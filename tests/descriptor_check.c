@@ -35,6 +35,69 @@ static void okf(int cond, const char *what, int got, int want)
 #define DT_ENDPOINT  0x05
 #define DT_HID       0x21
 
+// fsusb only enables an endpoint in hardware under `#if FUSB_EPn_MODE`, and every one of
+// them defaults to 0. Declaring an endpoint in the config descriptor without also setting
+// its FUSB_EPn_MODE gives an endpoint that exists on paper and not in silicon: the host
+// polls it and gets no handshake at all, not even a NAK, and drops the device after a few
+// timeouts. That is invisible until a client opens the device, so it does not show up as
+// "fails to enumerate" - it shows up as a device that vanishes mid-session.
+// (fsusb.h:375: USBFS_EP_RX = -1, USBFS_EP_TX = 1, USBFS_EP_RTX = 2. The "IN -1, OUT 1"
+// comment at fsusb.h:419 is wrong - TX is the IN direction.)
+#ifndef FUSB_EP1_MODE
+#define FUSB_EP1_MODE 0
+#endif
+#ifndef FUSB_EP2_MODE
+#define FUSB_EP2_MODE 0
+#endif
+#ifndef FUSB_EP3_MODE
+#define FUSB_EP3_MODE 0
+#endif
+#ifndef FUSB_EP4_MODE
+#define FUSB_EP4_MODE 0
+#endif
+#ifndef FUSB_EP5_MODE
+#define FUSB_EP5_MODE 0
+#endif
+#ifndef FUSB_EP6_MODE
+#define FUSB_EP6_MODE 0
+#endif
+#ifndef FUSB_EP7_MODE
+#define FUSB_EP7_MODE 0
+#endif
+static const int ep_mode[8] = {
+	0, FUSB_EP1_MODE, FUSB_EP2_MODE, FUSB_EP3_MODE,
+	FUSB_EP4_MODE, FUSB_EP5_MODE, FUSB_EP6_MODE, FUSB_EP7_MODE,
+};
+
+static void check_endpoint_enabled(uint8_t addr)
+{
+	const int  n     = addr & 0x0f;
+	const int  is_in = (addr & 0x80) != 0;
+	char       what[96];
+
+	snprintf(what, sizeof what, "endpoint %d (%s) has a FUSB_EP%d_MODE",
+	         n, is_in ? "IN" : "OUT", n);
+
+	if (n < 1 || n > 7) { ok(0, what, "endpoint number out of range"); return; }
+
+	const int mode = ep_mode[n];
+	if (mode == 0) {
+		ok(0, what, "FUSB_EPn_MODE is 0 - the endpoint is declared but never enabled "
+		            "in hardware; the host will time out on it and drop the device");
+		return;
+	}
+	// 1 = TX (IN), -1 = RX (OUT), 2 = both.
+	const int want = is_in ? 1 : -1;
+	if (mode != want && mode != 2) {
+		char detail[96];
+		snprintf(detail, sizeof detail, "mode is %d, expected %d (or 2 for bidirectional)",
+		         mode, want);
+		ok(0, what, detail);
+		return;
+	}
+	ok(1, what, NULL);
+}
+
 static void check_config_descriptor(void)
 {
 	const uint8_t *d = config_descriptor;
@@ -52,18 +115,26 @@ static void check_config_descriptor(void)
 	// Walk the chain by bLength: every descriptor must be non-empty and the walk
 	// must land exactly on the end of the array.
 	int off = 0, interfaces = 0, endpoints = 0, hids = 0, hid_off = -1;
+	uint8_t ep_addr[16];
 	while (off < total) {
 		const int len = d[off];
 		if (len == 0) { ok(0, "zero-length descriptor in the chain", NULL); return; }
 		if (off + len > total) { ok(0, "descriptor runs past the end of the array", NULL); return; }
 		switch (d[off + 1]) {
 		case DT_INTERFACE: interfaces++; break;
-		case DT_ENDPOINT:  endpoints++;  break;
+		case DT_ENDPOINT:
+			if (endpoints < (int)(sizeof ep_addr)) ep_addr[endpoints] = d[off + 2];
+			endpoints++;
+			break;
 		case DT_HID:       hids++; if (hid_off < 0) hid_off = off; break;
 		default: break;
 		}
 		off += len;
 	}
+
+	// Every endpoint we advertise must also be enabled in fsusb, or it is a black hole.
+	for (int i = 0; i < endpoints && i < (int)(sizeof ep_addr); i++)
+		check_endpoint_enabled(ep_addr[i]);
 	okf(off == total, "bLength chain lands exactly on the end of the array", off, total);
 
 	okf(interfaces == d[4], "bNumInterfaces matches the interface descriptors present",

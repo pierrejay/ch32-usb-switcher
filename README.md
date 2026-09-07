@@ -107,7 +107,8 @@ does not break the build, it just means the device never enumerates, with no dia
 anywhere. `make test` compiles the real `usb_config.h` on the host and checks every
 field that has to be kept in sync by hand — the length chain, the interface and
 endpoint counts against `FUSB_CONFIG_EPS`, the HID `wDescriptorLength` against the
-report descriptor, collection balance, and that the usage page is not Generic Desktop.
+report descriptor, collection balance, that the usage page is not Generic Desktop, and
+that every declared endpoint has a matching `FUSB_EPn_MODE` of the right direction.
 
 Run it after touching `usb_config.h`. It is much cheaper than bisecting a device that
 does not show up.
@@ -117,6 +118,15 @@ does not show up.
 - **`FUNCONF_USE_5V_VDD` must match the board**, and ch32fun will *not* do it for you.
   See [5 V operation](#5-v-operation) below — this is the one setting that can push
   D+/D- out of spec if it is wrong.
+- **Declaring an endpoint in the descriptors is not enough — set `FUSB_EPn_MODE` too.**
+  fsusb only enables the endpoint in hardware under `#if FUSB_EPn_MODE`, and it defaults
+  to 0. Without it the endpoint exists on paper and not in silicon: the host gets no
+  handshake at all on its polls, not even a NAK, and drops the device after a few
+  timeouts. It does *not* show up as "fails to enumerate" — the device works, then
+  vanishes mid-session, because macOS only starts polling an interrupt endpoint once a
+  client opens the device. `make test` now checks this. Note `1` = `USBFS_EP_TX` = the IN
+  direction; the "IN -1, OUT 1" comment at `fsusb.h:419` is wrong, the enum at
+  `fsusb.h:375` is authoritative.
 - **`fsusb.h` includes `fsusb.c`.** Include it from exactly one translation unit; do not
   add it to the source list.
 - **The entry point is `USBFSSetup()`.** The older standalone copy of the driver bundled
@@ -170,6 +180,15 @@ alone.
 
 ## Status
 
-The firmware builds clean (2.8 KB flash, 2.2 KB RAM) and the descriptor set is verified
-host-side, but **none of this has been run against real hardware yet** — no board was
-available. Enumeration and the actual switching still need a bench check.
+Verified on a CH32X035 board over USB, on macOS:
+
+- enumerates as `1209:0001`, `PrimaryUsagePage = 255` (not claimed by the OS input
+  stack, so no Input Monitoring prompt), `MaxFeatureReportSize = 2`
+- the report descriptor read back by the host is byte-identical to `SwitchRepDesc`
+- `SET_REPORT` and `GET_REPORT` both work, with consistent read-back
+- ~2500 transactions with zero failures, zero wrong states, and no re-enumeration
+  (IOKit `sessionID` stable throughout)
+
+Not yet exercised: the **5 V path** (see above — the test board runs at 3.3 V, so
+`usb_apply_5v_phy()` was not in the flashed binary), and the firmware driving a real
+load switch rather than an LED.

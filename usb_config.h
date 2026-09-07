@@ -16,6 +16,14 @@
 #include "ch32fun.h"
 
 #define FUSB_CONFIG_EPS       2  // EP0 + the mandatory interrupt IN endpoint
+// EP1 must ALSO be declared here, not just in the config descriptor below. fsusb only
+// runs `USBFS->UEP4_1_MOD |= USBFS_UEP1_TX_EN` under `#if FUSB_EP1_MODE`, which defaults
+// to 0 - so without this line the endpoint exists on paper and not in hardware, and the
+// host's periodic IN polls get no handshake at all (not even a NAK). macOS starts
+// polling as soon as a client opens the device, and drops it after a few timeouts:
+// the device silently re-enumerates mid-session. 1 = USBFS_EP_TX = IN.
+// (fsusb.h:419's "IN -1, OUT 1" comment is wrong; the enum at fsusb.h:375 is authoritative.)
+#define FUSB_EP1_MODE         1  // TX (IN)
 #define FUSB_SUPPORTS_SLEEP   0
 #define FUSB_HID_INTERFACES   1
 #define FUSB_CURSED_TURBO_DMA 0
