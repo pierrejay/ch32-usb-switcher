@@ -22,6 +22,37 @@
 #define SWITCH_ON  FUN_HIGH
 #define SWITCH_OFF FUN_LOW
 
+#if FUNCONF_USE_5V_VDD
+// ch32fun does not implement the 5 V USB path for the x035. In extralibs/fsusb.c the
+// CH32X03x branch has its FUSB_VDD_5V case commented out - it has been that way since
+// the file was first added - and unconditionally applies the 3.3 V configuration:
+//
+//     AFIO->CTLR = (AFIO->CTLR & ~(UDP_PUE_MASK | UDM_PUE_MASK))
+//                | USB_PHY_V33 | UDP_PUE_1K5 | USB_IOEN;
+//
+// Two things have to change when VDD is 5 V rather than 3.3 V:
+//
+//   - USB_PHY_V33 must be CLEARED. AFIO_CTLR bit 6 is documented as the "USB
+//     transceiver PHY output and pull-up limiter configuration". Setting it says the
+//     supply is already at USB signalling level so the transceiver can drive straight
+//     through; leaving it set on a 5 V rail would drive D+/D- out of spec.
+//   - The D+ pull-up drops from 1.5 kR to 10 kR, because it terminates to VDD. 1.5 kR
+//     to 5 V would park D+ well above the idle window the host expects.
+//
+// Applied right after USBFSSetup(), which is the only place it can go: setup writes
+// AFIO->CTLR itself, so anything done earlier is overwritten. That leaves a few
+// microseconds where D+ is pulled up through 1.5 kR, far below the host's attach
+// debounce, so it is not observable - but it is why this is a fix-up rather than a
+// configuration option.
+//
+// NOT VERIFIED ON HARDWARE. Inert unless FUNCONF_USE_5V_VDD is 1.
+static void usb_apply_5v_phy(void)
+{
+	AFIO->CTLR = (AFIO->CTLR & ~(UDP_PUE_MASK | UDM_PUE_MASK | USB_PHY_V33))
+	           | UDP_PUE_10K | USB_IOEN;
+}
+#endif
+
 // EP0 payload landing zone. fsusb copies the control data stage into this buffer
 // verbatim, report ID included, so byte 0 is the ID and byte 1 the state.
 static uint8_t g_report[SWITCH_REPORT_LEN];
@@ -95,6 +126,9 @@ int main(void)
 	funPinMode(SWITCH_PIN, GPIO_CFGLR_OUT_10Mhz_PP);
 
 	USBFSSetup();   // note: the older local copy in examples_x035 calls this FSUSBSetup()
+#if FUNCONF_USE_5V_VDD
+	usb_apply_5v_phy();
+#endif
 
 	while (1)
 	{

@@ -22,11 +22,14 @@
 #define FUSB_HID_USER_REPORTS 1
 #define FUSB_IO_PROFILE       1
 #define FUSB_USE_HPE          FUNCONF_ENABLE_HPE
-// NB: the ch32fun example wires this to FUNCONF_5V_OPERATION, a macro that does not
-// exist in the SDK - and FUSB_5V_OPERATION is itself read nowhere in fsusb.c, so the
-// whole thing is inert. The knob that actually matters for the x035 USB/PD front end
-// is FUNCONF_USE_5V_VDD, set in funconfig.h.
-#define FUSB_5V_OPERATION     FUNCONF_USE_5V_VDD
+// The name fsusb.c actually reads is FUSB_VDD_5V. (The examples_x035 copy instead
+// defines FUSB_5V_OPERATION from FUNCONF_5V_OPERATION - two macros that exist nowhere
+// else in the SDK, so that pair is pure decoration. Don't copy it.)
+//
+// Careful: on the x035 this still does nothing. See usb_switcher.c - fsusb.c's
+// CH32X03x branch has its 5 V case commented out and always applies the 3.3 V PHY
+// configuration, so the firmware re-applies the 5 V variant itself.
+#define FUSB_VDD_5V           FUNCONF_USE_5V_VDD
 
 #include "usb_defines.h"
 

@@ -114,20 +114,59 @@ does not show up.
 
 ## Gotchas
 
-- **`FUNCONF_USE_5V_VDD` in `funconfig.h` must match the board.** It changes the x035's
-  USB/PD front-end configuration; it is set to 0 (3.3 V) here. Note that the ch32fun
-  example's `FUNCONF_5V_OPERATION` is a red herring — that macro does not exist in the
-  SDK and `FUSB_5V_OPERATION` is read nowhere in `fsusb.c`.
+- **`FUNCONF_USE_5V_VDD` must match the board**, and ch32fun will *not* do it for you.
+  See [5 V operation](#5-v-operation) below — this is the one setting that can push
+  D+/D- out of spec if it is wrong.
 - **`fsusb.h` includes `fsusb.c`.** Include it from exactly one translation unit; do not
   add it to the source list.
 - **The entry point is `USBFSSetup()`.** The older standalone copy of the driver bundled
   in `examples_x035/usbdevice/` calls it `FSUSBSetup()`; the maintained one in
   `extralibs/` — which is what this project uses — does not.
+- **Don't copy `FUSB_5V_OPERATION` from the `examples_x035` config.** That macro and the
+  `FUNCONF_5V_OPERATION` it reads exist nowhere else in the SDK; the name `fsusb.c`
+  actually looks at is `FUSB_VDD_5V`.
 - **The USB identity is a placeholder.** `1209:0001` uses the pid.codes community VID.
   Register your own product ID there before distributing hardware, and update
   `usb_config.h`, `host/usbswitch.c` and the udev rule together.
 - **`SWITCH_PIN` is `PB12`** to match the WeAct board. Override at build time with
   `make EXTRA_CFLAGS=-DSWITCH_PIN=PAxx`.
+
+## 5 V operation
+
+The CH32X035 runs from 2 V to 5.5 V, and USB signalling has to stay at 3.3 V levels
+either way. Two `AFIO_CTLR` fields change with the supply:
+
+| field | 3.3 V | 5 V |
+|---|---|---|
+| `USB_PHY_V33` (bit 6) — "USB transceiver PHY output and pull-up limiter configuration" | set | **cleared** |
+| `UDP_PUE` (bits 3:2) — D+ pull-up | `1K5` | **`10K`** |
+
+Setting `USB_PHY_V33` tells the transceiver its supply is already at signalling level, so
+it drives straight through; leaving it set on a 5 V rail drives D+/D- out of spec. And
+the pull-up terminates to VDD, so 1.5 kΩ to 5 V would park D+ well above the idle window
+the host expects — hence 10 kΩ instead.
+
+**ch32fun does not implement this for the x035.** In `extralibs/fsusb.c` the `CH32X03x`
+branch has its `FUSB_VDD_5V` case commented out — it has been that way since the file was
+added — and unconditionally applies the 3.3 V configuration. Defining
+`FUNCONF_USE_5V_VDD 1` on its own therefore changes nothing.
+
+So this firmware re-applies the 5 V variant itself, in `usb_apply_5v_phy()`, immediately
+after `USBFSSetup()` — the only place it can go, since setup writes `AFIO->CTLR` itself
+and would overwrite anything done earlier. That leaves a few microseconds where D+ is
+pulled up through 1.5 kΩ, orders of magnitude below the host's attach debounce.
+
+```sh
+make EXTRA_CFLAGS=-DFUNCONF_USE_5V_VDD=1     # or flip the default in funconfig.h
+```
+
+The generated code has been checked in the disassembly (`andi -208` / `ori 136` on
+`AFIO->CTLR`, i.e. clear `UDM_PUE`/`UDP_PUE`/`USB_PHY_V33`, then set `UDP_PUE_10K` and
+`USB_IOEN`) but, like the rest of this repo, **has not been run on hardware**.
+
+Unrelated but adjacent: `USBPD_PHY_V33` and `USBPD_IN_HVT` (bits 8 and 9) do the same job
+for the USB-PD transceiver on PC14/PC15. This firmware does not use PD, so it leaves them
+alone.
 
 ## Status
 
