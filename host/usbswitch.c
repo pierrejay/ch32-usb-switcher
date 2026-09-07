@@ -1,23 +1,32 @@
 // usbswitch.c - host CLI for the CH32 USB switcher.
 //
-//   usbswitch on        power the downstream port
-//   usbswitch off       cut it
-//   usbswitch status    print the state the device reports (on|off)
-//   usbswitch toggle    read, then invert
+//   usbswitch list                 list every switcher plugged in, with its serial
+//   usbswitch on                   power the downstream port
+//   usbswitch off                  cut it
+//   usbswitch toggle               read, then invert
+//   usbswitch status               print "on" or "off"
+//   usbswitch is-on                print nothing; exit 0 if on, 2 if off
 //
-// Speaks the device's single HID FEATURE report. hidapi puts the report ID in byte 0
-// of the buffer and transfers it as part of the control payload, so every exchange is
-// two bytes: { report id, state }.
+//   -s / --serial <prefix>         pick one board when several are plugged in
+//   -q / --quiet                   suppress the confirmation line
 //
-// Exit status is 0 on success, 1 on failure; `status` also exits 0 for on and 0 for
-// off (the state is on stdout) - use `--quiet` with `is-on` if you want the state in
-// the exit code for shell scripting.
+// Speaks the device's single HID FEATURE report. hidapi puts the report ID in byte 0 of
+// the buffer and transfers it as part of the control payload, so every exchange is two
+// bytes: { report id, state }.
+//
+// Each board reports its chip's 96-bit factory unique ID as the USB serial (24 hex
+// characters), so several switchers on one host are distinguishable. Matching is on a
+// PREFIX, case-insensitive: the first few characters are enough in practice and nobody
+// has to type all 24. If the selection is ambiguous the tool refuses and lists the
+// candidates rather than picking one - silently switching the wrong port is worse than
+// doing nothing.
 #include <hidapi.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
 
 // Must match usb_config.h.
 #define VENDOR_ID         0x1209
@@ -28,41 +37,95 @@
 static void usage(FILE *out, const char *argv0)
 {
 	fprintf(out,
-		"usage: %s <on|off|toggle|status|is-on> [--serial <serial>] [--quiet]\n"
+		"usage: %s <list|on|off|toggle|status|is-on> [-s <serial-prefix>] [-q]\n"
 		"\n"
+		"  list     list every switcher plugged in, with its serial\n"
 		"  on       power the downstream port\n"
 		"  off      cut power to the downstream port\n"
 		"  toggle   read the current state, then invert it\n"
 		"  status   print \"on\" or \"off\"\n"
 		"  is-on    print nothing; exit 0 if on, 2 if off (for shell tests)\n"
 		"\n"
-		"  --serial <s>  select a specific device when several are plugged in\n"
-		"  --quiet       suppress the confirmation line\n",
+		"  -s, --serial <prefix>  select one board by a prefix of its serial\n"
+		"  -q, --quiet            suppress the confirmation line\n",
 		argv0);
 }
 
-static hid_device *open_device(const char *serial)
+// Case-insensitive prefix match of a device serial against what the user typed.
+static int serial_matches(const wchar_t *serial, const char *prefix)
 {
-	if (!serial) {
-		hid_device *h = hid_open(VENDOR_ID, PRODUCT_ID, NULL);
-		if (!h)
-			fprintf(stderr,
-				"no switcher found (%04x:%04x).\n"
-				"On Linux, hidraw needs the udev rule from udev/ for non-root access.\n",
-				VENDOR_ID, PRODUCT_ID);
-		return h;
+	if (!prefix || !*prefix) return 1;      // no filter: everything matches
+	if (!serial) return 0;
+
+	for (size_t i = 0; prefix[i]; i++) {
+		if (!serial[i]) return 0;           // prefix longer than the serial
+		if (towlower(serial[i]) != towlower((wchar_t)(unsigned char)prefix[i])) return 0;
+	}
+	return 1;
+}
+
+static int cmd_list(const char *prefix)
+{
+	struct hid_device_info *devs = hid_enumerate(VENDOR_ID, PRODUCT_ID);
+	int n = 0;
+
+	for (struct hid_device_info *d = devs; d; d = d->next) {
+		if (!serial_matches(d->serial_number, prefix)) continue;
+		printf("%ls  %ls\n",
+		       d->serial_number ? d->serial_number : L"(no serial)",
+		       d->product_string ? d->product_string : L"");
+		n++;
+	}
+	hid_free_enumeration(devs);
+
+	if (n == 0) {
+		fprintf(stderr, "no switcher found (%04x:%04x)%s%s\n",
+		        VENDOR_ID, PRODUCT_ID,
+		        prefix ? " matching serial prefix " : "",
+		        prefix ? prefix : "");
+		return 1;
+	}
+	return 0;
+}
+
+// Resolve exactly one device, or explain why not. Returns NULL on failure.
+static hid_device *open_device(const char *prefix)
+{
+	struct hid_device_info *devs = hid_enumerate(VENDOR_ID, PRODUCT_ID);
+	struct hid_device_info *hit = NULL;
+	int n = 0;
+
+	for (struct hid_device_info *d = devs; d; d = d->next) {
+		if (!serial_matches(d->serial_number, prefix)) continue;
+		if (!hit) hit = d;
+		n++;
 	}
 
-	wchar_t wide[128];
-	size_t n = mbstowcs(wide, serial, sizeof(wide) / sizeof(*wide) - 1);
-	if (n == (size_t)-1) {
-		fprintf(stderr, "invalid serial string\n");
+	if (n == 0) {
+		fprintf(stderr, "no switcher found (%04x:%04x)", VENDOR_ID, PRODUCT_ID);
+		if (prefix) fprintf(stderr, " matching serial prefix '%s'", prefix);
+		fprintf(stderr, ".\nOn Linux, hidraw needs the udev rule from udev/ for "
+		                "non-root access.\n");
+		hid_free_enumeration(devs);
 		return NULL;
 	}
-	wide[n] = L'\0';
 
-	hid_device *h = hid_open(VENDOR_ID, PRODUCT_ID, wide);
-	if (!h) fprintf(stderr, "no switcher with serial '%s'\n", serial);
+	if (n > 1) {
+		// Refuse rather than guess: these switch power to real hardware.
+		fprintf(stderr, "%d switchers match%s%s; select one with -s <serial-prefix>:\n",
+		        n, prefix ? " serial prefix " : "", prefix ? prefix : "");
+		for (struct hid_device_info *d = devs; d; d = d->next)
+			if (serial_matches(d->serial_number, prefix))
+				fprintf(stderr, "  %ls\n",
+				        d->serial_number ? d->serial_number : L"(no serial)");
+		hid_free_enumeration(devs);
+		return NULL;
+	}
+
+	hid_device *h = hid_open_path(hit->path);
+	if (!h) fprintf(stderr, "cannot open %ls: %ls\n",
+	                hit->serial_number ? hit->serial_number : L"(no serial)", hid_error(NULL));
+	hid_free_enumeration(devs);
 	return h;
 }
 
@@ -103,10 +166,10 @@ int main(int argc, char **argv)
 	int quiet = 0;
 
 	for (int i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "--serial")) {
+		if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "--serial")) {
 			if (++i >= argc) { usage(stderr, argv[0]); return 1; }
 			serial = argv[i];
-		} else if (!strcmp(argv[i], "--quiet")) {
+		} else if (!strcmp(argv[i], "-q") || !strcmp(argv[i], "--quiet")) {
 			quiet = 1;
 		} else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
 			usage(stdout, argv[0]);
@@ -121,6 +184,12 @@ int main(int argc, char **argv)
 	if (!cmd) { usage(stderr, argv[0]); return 1; }
 
 	if (hid_init()) { fprintf(stderr, "hid_init failed\n"); return 1; }
+
+	if (!strcmp(cmd, "list")) {
+		int rc = cmd_list(serial);
+		hid_exit();
+		return rc;
+	}
 
 	hid_device *h = open_device(serial);
 	if (!h) { hid_exit(); return 1; }

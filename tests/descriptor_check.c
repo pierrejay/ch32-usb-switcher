@@ -175,6 +175,40 @@ static void check_config_descriptor(void)
 	}
 }
 
+// The serial is the only descriptor built at run time (from the chip unique ID), so its
+// header is written by hand rather than derived from a string literal like the others.
+static void check_serial_descriptor(void)
+{
+	printf("serial descriptor (%d bytes, %d hex chars)\n",
+	       (int)sizeof(serial_descriptor), SERIAL_HEX_CHARS);
+
+	okf(serial_descriptor.bLength == sizeof(serial_descriptor),
+	    "serial bLength matches the struct size",
+	    serial_descriptor.bLength, (int)sizeof(serial_descriptor));
+	okf(serial_descriptor.bDescriptorType == 0x03, "serial bDescriptorType is STRING",
+	    serial_descriptor.bDescriptorType, 0x03);
+	okf((int)sizeof(serial_descriptor) == 2 + 2 * SERIAL_HEX_CHARS,
+	    "serial size is a 2-byte header plus UTF-16 characters",
+	    (int)sizeof(serial_descriptor), 2 + 2 * SERIAL_HEX_CHARS);
+
+	// descriptor_list stores lengths in a uint8_t, so an over-long serial would be
+	// truncated silently and the host would read a malformed string descriptor.
+	ok((int)sizeof(serial_descriptor) <= 255,
+	   "serial descriptor fits the uint8_t length field of descriptor_list", NULL);
+
+	int found = 0;
+	for (unsigned i = 0; i < DESCRIPTOR_LIST_ENTRIES; i++) {
+		if (descriptor_list[i].lIndexValue != 0x04090303) continue;
+		found = 1;
+		ok(descriptor_list[i].addr == (const uint8_t *)&serial_descriptor,
+		   "the serial descriptor_list entry points at the run-time buffer", NULL);
+		okf(descriptor_list[i].length == sizeof(serial_descriptor),
+		    "serial descriptor_list length",
+		    descriptor_list[i].length, (int)sizeof(serial_descriptor));
+	}
+	ok(found, "descriptor_list has a serial-string entry (0x04090303)", NULL);
+}
+
 static void check_device_descriptor(void)
 {
 	printf("device descriptor (%d bytes)\n", (int)sizeof(device_descriptor));
@@ -245,6 +279,7 @@ int main(void)
 	check_device_descriptor();
 	check_config_descriptor();
 	check_report_descriptor();
+	check_serial_descriptor();
 
 	if (failures) {
 		printf("\n%d check(s) FAILED\n", failures);

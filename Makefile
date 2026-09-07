@@ -1,54 +1,115 @@
 # ch32-usb-switcher - HID-controlled USB power pass-through switch (CH32X035).
 #
-# Most of the work is done by ch32fun's own build system: it derives its location
-# from MAKEFILE_LIST, generates the startup glue and provides the flash targets.
-# We only override the linker script and the toolchain prefix.
+#   make                       build the reference board firmware
+#   make BOARD=weact           build for a WeAct CH32X035 dev board
+#   make flash                 flash over the USB bootloader (hold BOOT while plugging in)
+#   make BOARD=weact flash
+#   make host                  build the host CLI in host/
+#   make test                  run the host-side descriptor checks (no hardware)
+#   make clean                 remove every build artefact
 #
-#   make            build usb_switcher.bin (ch32fun builds in place)
-#   make flash      flash over the USB bootloader (hold BOOT while plugging in)
-#   make cv_flash   flash with minichlink through a WCH-Link / tapioca probe
-#   make host       build the host CLI in host/
-#   make test       run the host-side descriptor checks (no hardware)
-#   make clean      remove every build artefact
+# Board options:
+#   BOARD=reference  (default)  the switcher PCB: 5 V supply, load switch on PA4
+#   BOARD=weact                 WeAct CH32X035 dev board: 3.3 V, PB12 (on-board LED)
+#   PREFIX=<prefix>             override RISC-V toolchain auto-detection
+#   EXTRA_CPPFLAGS=<flags>      extra defines for a one-off board
+#
+# This does NOT use ch32fun.mk's build rules. That file is written for single-file
+# examples: TARGET is both the output name and the source basename, so it cannot produce
+# one artefact per board. Getting that wrong here is not cosmetic - flashing the 3.3 V
+# build onto the 5 V board drives D+/D- out of spec - so every artefact carries its board
+# name and lives in its own directory. The ch32fun submodule is still the source of the
+# SDK; only the recipes below are ours.
 
-TARGET     := usb_switcher
-TARGET_MCU := CH32X035
+PROJECT := usb-switcher
+BOARD   ?= reference
 
-# ch32fun defaults to a riscv64-elf- prefix. Pick the first toolchain on PATH that
-# can actually target this part, so the build works with whatever the machine has
-# (a PlatformIO riscv-wch-elf, a distro riscv64-unknown-elf, ...). Override with
-# `make PREFIX=...` if the guess is wrong.
+ifeq ($(BOARD),reference)
+BOARD_CPPFLAGS := -DSWITCH_PIN=PA4 -DFUNCONF_USE_5V_VDD=1
+else ifeq ($(BOARD),weact)
+BOARD_CPPFLAGS := -DSWITCH_PIN=PB12 -DFUNCONF_USE_5V_VDD=0
+else
+$(error Unknown BOARD '$(BOARD)'; expected one of: reference weact)
+endif
+
+CH32FUN       := sdk/ch32fun/ch32fun
+LINKER_SCRIPT := ldscript/Link_CH32X035.ld
+BUILD_DIR     := build/$(BOARD)
+TARGET        := $(BUILD_DIR)/$(PROJECT)-$(BOARD)
+
+# rv32imac rather than the probe's rv32imacxw: xw is a WCH-specific extension that only
+# their toolchain accepts, and this firmware is nowhere near the flash budget. Keeping the
+# base ISA means any RISC-V toolchain can build it.
+ARCH_FLAGS := -march=rv32imac -mabi=ilp32
+
 DETECTED_PREFIX := $(shell \
 	for p in riscv-wch-elf riscv-none-embed riscv-none-elf riscv64-unknown-elf \
 		riscv64-elf riscv32-unknown-elf; do \
 		command -v $$p-gcc >/dev/null 2>&1 || continue; \
-		$$p-gcc -march=rv32imac -mabi=ilp32 -x c -c /dev/null -o /dev/null >/dev/null 2>&1 || continue; \
+		$$p-gcc $(ARCH_FLAGS) -x c -c /dev/null -o /dev/null >/dev/null 2>&1 || continue; \
 		printf '%s' $$p; break; \
 	done)
-ifneq ($(DETECTED_PREFIX),)
 PREFIX ?= $(DETECTED_PREFIX)
-endif
 
-# Keep the SDK checkout clean: ch32fun.mk would otherwise generate its linker
-# script inside sdk/ch32fun/ and leave the pinned submodule permanently dirty.
-LINKER_SCRIPT := ldscript/Link_CH32X035.ld
+CC      := $(PREFIX)-gcc
+OBJCOPY := $(PREFIX)-objcopy
+SIZE    := $(PREFIX)-size
+WCHISP  ?= wchisp
 
-WCHISP ?= wchisp
+CODEGEN_FLAGS := $(ARCH_FLAGS) -Os -g -flto -ffunction-sections -fdata-sections \
+	-fmessage-length=0 -msmall-data-limit=8 -msave-restore -fsigned-char -fno-common
+# -Wno-expansion-to-defined: extralibs/fsusb.c:84 uses `defined` inside a macro expansion.
+# It is upstream code and fsusb.c is compiled as part of usb_switcher.c, so it cannot be
+# given its own flags. Everything else is built at -Wall -Wextra with no warnings.
+CFLAGS := $(CODEGEN_FLAGS) -std=gnu11 -Wall -Wextra -MMD -MP \
+	-DCH32X035F8 -DCH32X03X -DCH32X03x -DCH32X035 \
+	-I. -I$(CH32FUN) -I$(CH32FUN)/../extralibs \
+	-Wno-expansion-to-defined \
+	$(BOARD_CPPFLAGS) $(EXTRA_CPPFLAGS)
+LDFLAGS := $(CODEGEN_FLAGS) -static-libgcc -nostdlib \
+	-T$(LINKER_SCRIPT) -Wl,--gc-sections -Wl,--print-memory-usage \
+	-Wl,-Map=$(TARGET).map
+LDLIBS := -lgcc
 
-include sdk/ch32fun/ch32fun/ch32fun.mk
+# usb_switcher.c pulls in fsusb.h, which #includes fsusb.c - so the USB stack is compiled
+# as part of this translation unit and must not be listed separately.
+OBJECTS := $(BUILD_DIR)/usb_switcher.o $(BUILD_DIR)/ch32fun.o
+DEPS    := $(OBJECTS:.o=.d)
 
-.PHONY: all flash host test clean-host clean-tests check-submodules
+.PHONY: all firmware flash host test clean clean-host clean-tests check-tools check-submodules
 
-all: check-submodules build
+all: firmware
 
-check-submodules:
-	@test -f sdk/ch32fun/ch32fun/ch32fun.c || { \
-		echo "Missing sdk/ch32fun; run: git submodule update --init" >&2; exit 1; }
+firmware: $(TARGET).bin
+
+$(OBJECTS): | check-tools check-submodules
+
+$(BUILD_DIR)/usb_switcher.o: usb_switcher.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/ch32fun.o: $(CH32FUN)/ch32fun.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -Wno-unused-parameter -c $< -o $@
+
+$(TARGET).elf: $(OBJECTS) $(LINKER_SCRIPT)
+	@mkdir -p $(@D)
+	$(CC) $(OBJECTS) $(LDFLAGS) $(LDLIBS) -o $@
+	$(SIZE) $@
+
+$(TARGET).bin: $(TARGET).elf
+	$(OBJCOPY) -O binary $< $@
+
+check-tools:
 	@test -n "$(PREFIX)" || { \
 		echo "No RISC-V toolchain found; set PREFIX=<prefix> (expects <prefix>-gcc)" >&2; exit 1; }
+	@command -v $(CC) >/dev/null 2>&1 || { echo "Missing $(CC)" >&2; exit 1; }
 
-# The board has no debug header by default, so the USB bootloader is the normal
-# path: plug it in while holding BOOT, then run this.
+check-submodules:
+	@test -f $(CH32FUN)/ch32fun.c || { \
+		echo "Missing sdk/ch32fun; run: git submodule update --init" >&2; exit 1; }
+
+# Plug the board in while holding BOOT, then run this.
 flash: $(TARGET).bin
 	$(WCHISP) flash $(TARGET).bin
 
@@ -56,8 +117,8 @@ host:
 	+$(MAKE) -C host
 
 # Descriptor consistency checks. USB descriptors fail silently - a wrong length just
-# means the device never enumerates - so this runs the numbers that have to be kept
-# in sync by hand. No hardware and no cross toolchain needed.
+# means the device never enumerates - so this runs the numbers that have to be kept in
+# sync by hand. No hardware and no cross toolchain needed.
 test:
 	+$(MAKE) -C tests
 
@@ -67,4 +128,7 @@ clean-host:
 clean-tests:
 	+$(MAKE) -C tests clean
 
-clean: cv_clean clean-host clean-tests
+clean: clean-host clean-tests
+	rm -rf build
+
+-include $(DEPS)

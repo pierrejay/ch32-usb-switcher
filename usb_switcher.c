@@ -9,18 +9,14 @@
 // HID rather than a keyboard/mouse or a CDC port.
 
 #include "ch32fun.h"
+#include "board_config.h"
 #include "fsusb.h"     // resolves to sdk/ch32fun/extralibs/, and #includes fsusb.c itself
 
-// Enable line for the load switch. The switch's enable input has an external
-// pull-up, so a dead MCU - or one whose pin is still high-Z out of reset - leaves
-// the downstream port POWERED. The firmware's job is therefore never to "keep the
-// load alive", only to avoid pulling the line low unintentionally.
-#ifndef SWITCH_PIN
-#define SWITCH_PIN PB12
-#endif
-
-#define SWITCH_ON  FUN_HIGH
-#define SWITCH_OFF FUN_LOW
+// SWITCH_PIN / SWITCH_LEVEL_ON / SWITCH_LEVEL_OFF come from board_config.h, which the
+// Makefile parameterises per BOARD. The enable input has an external pull-up, so a dead
+// MCU - or one whose pin is still high-Z out of reset - leaves the downstream port
+// POWERED. The firmware's job is therefore never to "keep the load alive", only to
+// avoid pulling the line to the off level unintentionally.
 
 #if FUNCONF_USE_5V_VDD
 // ch32fun does not implement the 5 V USB path for the x035. In extralibs/fsusb.c the
@@ -109,6 +105,22 @@ int HandleHidUserReportDataIn(struct _USBState *ctx, uint8_t *data, int len)
 	return len;
 }
 
+// Build the USB serial string from the chip's factory unique ID, so that two switchers
+// on the same host are told apart. ESIG->UID0..2 is 96 read-only bits programmed at
+// manufacture; we print them MSB-first as 24 hex characters into the RAM descriptor
+// declared in usb_config.h. Must run BEFORE USBFSSetup(): after that the host may ask
+// for the string at any moment.
+static void usb_serial_init(void)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	const uint32_t uid[3] = { ESIG->UID2, ESIG->UID1, ESIG->UID0 };
+
+	int n = 0;
+	for (int w = 0; w < 3; w++)
+		for (int nibble = 7; nibble >= 0; nibble--)
+			serial_descriptor.wString[n++] = (uint16_t)hex[(uid[w] >> (nibble * 4)) & 0xF];
+}
+
 // ---- main ------------------------------------------------------------------
 
 int main(void)
@@ -122,10 +134,11 @@ int main(void)
 	// the downstream port off on every single MCU reset. Between reset and this point
 	// the pin is high-Z and the external pull-up holds the switch on, so the line is
 	// never released long enough to matter.
-	funDigitalWrite(SWITCH_PIN, SWITCH_ON);
+	funDigitalWrite(SWITCH_PIN, SWITCH_LEVEL_ON);
 	funPinMode(SWITCH_PIN, GPIO_CFGLR_OUT_10Mhz_PP);
 
-	USBFSSetup();   // note: the older local copy in examples_x035 calls this FSUSBSetup()
+	usb_serial_init();   // must precede USBFSSetup(): the host can ask for the string at once
+	USBFSSetup();        // note: the older local copy in examples_x035 calls this FSUSBSetup()
 #if FUNCONF_USE_5V_VDD
 	usb_apply_5v_phy();
 #endif
@@ -135,7 +148,7 @@ int main(void)
 		uint8_t want = g_requested;
 		if (want != g_applied)
 		{
-			funDigitalWrite(SWITCH_PIN, want ? SWITCH_ON : SWITCH_OFF);
+			funDigitalWrite(SWITCH_PIN, want ? SWITCH_LEVEL_ON : SWITCH_LEVEL_OFF);
 			g_applied = want;
 		}
 	}

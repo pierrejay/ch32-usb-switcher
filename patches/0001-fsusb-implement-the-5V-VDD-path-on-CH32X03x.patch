@@ -1,0 +1,36 @@
+diff --git a/extralibs/fsusb.c b/extralibs/fsusb.c
+index 1fe666f..bf89a85 100644
+--- a/extralibs/fsusb.c
++++ b/extralibs/fsusb.c
+@@ -887,11 +887,14 @@ int USBFSSetup()
+ 
+ #if defined (CH32X03x)
+ 	RCC->APB2PCENR |= RCC_APB2Periph_AFIO | RCC_APB2Periph_GPIOC;
+-// #ifdef FUSB_VDD_5V
+-	// AFIO->CTLR = (AFIO->CTLR & ~(UDP_PUE_MASK | UDM_PUE_MASK | USB_PHY_V33)) | UDP_PUE_10K | USB_IOEN;
+-// #else
++#if defined(FUSB_VDD_5V) && FUSB_VDD_5V
++	// 5 V VDD: clear USB_PHY_V33 so the transceiver's output and pull-up limiter bring
++	// signalling down to USB levels instead of driving straight through, and use the 10k
++	// D+ pull-up - it terminates to VDD, so 1k5 to 5 V parks D+ above the idle window.
++	AFIO->CTLR = (AFIO->CTLR & ~(UDP_PUE_MASK | UDM_PUE_MASK | USB_PHY_V33)) | UDP_PUE_10K | USB_IOEN;
++#else
+ 	AFIO->CTLR = (AFIO->CTLR & ~(UDP_PUE_MASK | UDM_PUE_MASK )) | USB_PHY_V33 | UDP_PUE_1K5 | USB_IOEN;
+-// #endif
++#endif
+ 	// Enable PC16/17 Alternate Function (USB)
+ 	// According to EVT, GPIO16 = GPIO_Mode_IN_FLOATING, GPIO17 = GPIO_Mode_IPU
+ 	GPIOC->CFGXR = 	( GPIOC->CFGXR & ~( (0xf<<(4*0)) | (0xf<<(4*1)) ) )  |
+diff --git a/extralibs/fsusb.h b/extralibs/fsusb.h
+index 9cb1ec0..c967347 100644
+--- a/extralibs/fsusb.h
++++ b/extralibs/fsusb.h
+@@ -416,7 +416,7 @@ struct _USBState
+ 	uint8_t* pCtrlPayloadPtr;
+ 
+ 	uint8_t ENDPOINTS[FUSB_CONFIG_EPS][64];
+-	USBFS_EP_mode endpoint_mode[FUSB_CONFIG_EPS+1]; // IN -1, OUT 1, OFF 0
++	USBFS_EP_mode endpoint_mode[FUSB_CONFIG_EPS+1]; // OUT (RX) -1, IN (TX) 1, both 2, OFF 0
+ 
+ 	#define CTRL0BUFF               (USBFSCTX.ENDPOINTS[0])
+ 	#define pUSBFS_SetupReqPak      ((tusb_control_request_t*)CTRL0BUFF)

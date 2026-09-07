@@ -5,14 +5,57 @@ line. A CH32X035 drives the enable input of a load switch on the downstream VBUS
 and exposes it as a **driverless HID device**.
 
 ```sh
-./host/usbswitch off       # cut power to the downstream port
-./host/usbswitch on
-./host/usbswitch status    # -> on | off
-./host/usbswitch toggle
+usbswitch list             # every switcher plugged in, with its serial
+usbswitch off              # cut power to the downstream port
+usbswitch on
+usbswitch status           # -> on | off
+usbswitch toggle
+usbswitch -s A1B2 off      # pick one board by a prefix of its serial
 ```
 
 No driver, no admin rights, nothing to install on Windows or macOS. On Linux you need
 one udev rule for non-root access to `/dev/hidraw*` — see `udev/`.
+
+## Boards
+
+| `BOARD=` | supply | switch pin | what it is |
+|---|---|---|---|
+| `reference` *(default)* | **5 V** | `PA4` | the switcher PCB |
+| `weact` | 3.3 V | `PB12` | WeAct CH32X035 dev board; the on-board LED stands in for the load switch |
+
+The supply voltage is not a label — it selects the USB transceiver configuration (see
+[5 V operation](#5-v-operation)). **Flashing the 3.3 V build onto the 5 V board drives
+D+/D- out of spec.** That is why each variant builds into its own directory and carries
+its board name in the filename:
+
+```
+build/reference/usb-switcher-reference.bin
+build/weact/usb-switcher-weact.bin
+```
+
+## Telling several switchers apart
+
+Each board reports its chip's 96-bit factory unique ID (`ESIG->UID0..2`) as the USB
+serial, 24 hex characters, built at boot by `usb_serial_init()`. A compile-time constant
+would make every board identical, and `hid_open(vid, pid, NULL)` would then pick an
+arbitrary one — which, on a tool that cuts power to real hardware, is the wrong kind of
+surprise.
+
+The full ID is used rather than a fold of it: dies from the same wafer share large parts
+of the value, so truncating invites collisions between exactly the boards most likely to
+end up on one desk. The CLI matches on a **prefix**, case-insensitive, so nobody types 24
+characters:
+
+```sh
+$ usbswitch list
+7A3C91E0F45B2D8814009E22  CH32 USB Switcher
+5B1204FFA9330C7712008D41  CH32 USB Switcher
+
+$ usbswitch -s 7a3c off
+```
+
+With several boards attached and no `-s`, the CLI **refuses and lists the candidates**
+rather than guessing.
 
 ## Why HID
 
@@ -76,29 +119,37 @@ The split costs nothing and removes the failure mode regardless.)
 
 | path | what |
 |---|---|
-| `usb_switcher.c` | the whole firmware: four HID hooks and a main loop |
+| `usb_switcher.c` | the whole firmware: four HID hooks, the serial builder and a main loop |
+| `board_config.h` | per-board wiring (pin, active level); the Makefile parameterises it |
 | `usb_config.h` | USB identity and the hand-laid descriptor bytes |
 | `funconfig.h` | ch32fun build configuration (clock, 5 V mode, no printf) |
 | `host/` | the hidapi CLI |
 | `tests/` | host-side descriptor consistency checks |
 | `ldscript/` | linker script; full 20 KiB SRAM (no PIOC here) |
 | `udev/` | Linux rule for non-root hidraw access |
+| `patches/` | upstream ch32fun fixes, **not applied** — see that README for why |
 | `sdk/ch32fun` | pinned ch32fun submodule; the USB stack is its `extralibs/fsusb.h` |
 
 ## Build
 
 ```sh
 git submodule update --init
-make                # firmware -> usb_switcher.bin
-make host           # host CLI  -> host/usbswitch
-make test           # descriptor checks, no hardware needed
-make flash          # via the USB bootloader: hold BOOT while plugging in (needs wchisp)
-make cv_flash       # via minichlink and a WCH-Link / tapioca probe
+make                     # reference board -> build/reference/usb-switcher-reference.bin
+make BOARD=weact         # dev board       -> build/weact/usb-switcher-weact.bin
+make host                # host CLI        -> host/usbswitch
+make test                # descriptor checks, no hardware needed
+make flash               # USB bootloader: hold BOOT while plugging in (needs wchisp)
+make BOARD=weact flash
 ```
 
 The toolchain prefix is auto-detected (`riscv-wch-elf`, `riscv-none-embed`,
 `riscv64-unknown-elf`, …); override with `make PREFIX=...`. hidapi is needed only for
 the host CLI (`brew install hidapi` / `apt install libhidapi-dev`).
+
+This project does **not** use `ch32fun.mk`'s build rules. That file is written for
+single-file examples, where `TARGET` is both the output name and the source basename, so
+it cannot produce one artefact per board. The submodule is still the source of the SDK;
+only the recipes are ours.
 
 ## Run the descriptor checks
 
@@ -138,8 +189,10 @@ does not show up.
 - **The USB identity is a placeholder.** `1209:0001` uses the pid.codes community VID.
   Register your own product ID there before distributing hardware, and update
   `usb_config.h`, `host/usbswitch.c` and the udev rule together.
-- **`SWITCH_PIN` is `PB12`** to match the WeAct board. Override at build time with
-  `make EXTRA_CFLAGS=-DSWITCH_PIN=PAxx`.
+- **The pin and supply come from `BOARD=`**, not from editing sources. `board_config.h`
+  holds the defaults and documents the coupling between the active level and the external
+  pull-up: they are what make the board fail safe (dead MCU ⇒ port powered), so inverting
+  one without the other quietly removes that property.
 
 ## 5 V operation
 
@@ -159,15 +212,18 @@ the host expects — hence 10 kΩ instead.
 **ch32fun does not implement this for the x035.** In `extralibs/fsusb.c` the `CH32X03x`
 branch has its `FUSB_VDD_5V` case commented out — it has been that way since the file was
 added — and unconditionally applies the 3.3 V configuration. Defining
-`FUNCONF_USE_5V_VDD 1` on its own therefore changes nothing.
+`FUNCONF_USE_5V_VDD 1` on its own therefore changes nothing. `patches/` carries the
+upstream fix, deliberately unapplied; see that README.
 
 So this firmware re-applies the 5 V variant itself, in `usb_apply_5v_phy()`, immediately
 after `USBFSSetup()` — the only place it can go, since setup writes `AFIO->CTLR` itself
 and would overwrite anything done earlier. That leaves a few microseconds where D+ is
 pulled up through 1.5 kΩ, orders of magnitude below the host's attach debounce.
 
+`BOARD=reference` sets it; `BOARD=weact` clears it. For a one-off board:
+
 ```sh
-make EXTRA_CFLAGS=-DFUNCONF_USE_5V_VDD=1     # or flip the default in funconfig.h
+make EXTRA_CPPFLAGS=-DFUNCONF_USE_5V_VDD=1
 ```
 
 The generated code has been checked in the disassembly (`andi -208` / `ori 136` on
@@ -180,7 +236,7 @@ alone.
 
 ## Status
 
-Verified on a CH32X035 board over USB, on macOS:
+The `weact` build is verified on a CH32X035 board over USB, on macOS:
 
 - enumerates as `1209:0001`, `PrimaryUsagePage = 255` (not claimed by the OS input
   stack, so no Input Monitoring prompt), `MaxFeatureReportSize = 2`
@@ -189,6 +245,8 @@ Verified on a CH32X035 board over USB, on macOS:
 - ~2500 transactions with zero failures, zero wrong states, and no re-enumeration
   (IOKit `sessionID` stable throughout)
 
-Not yet exercised: the **5 V path** (see above — the test board runs at 3.3 V, so
-`usb_apply_5v_phy()` was not in the flashed binary), and the firmware driving a real
-load switch rather than an LED.
+Not yet exercised, all on the `reference` build: the **5 V path** (`usb_apply_5v_phy()`
+is compiled in only there, and the dev board runs at 3.3 V), **`PA4`** as the switch pin,
+the firmware driving a **real load switch** rather than an LED, and **two switchers on
+one host** — the per-chip serial and the CLI's prefix matching have been exercised
+against a single board only.

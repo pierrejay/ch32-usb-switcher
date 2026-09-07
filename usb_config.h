@@ -133,28 +133,48 @@ static const uint8_t config_descriptor[] =
 // ---- strings ---------------------------------------------------------------
 #define STR_MANUFACTURER u"pierrejay"
 #define STR_PRODUCT      u"CH32 USB Switcher"
-#define STR_SERIAL       u"USBSW0001"
+
+// The serial number is NOT a compile-time constant. Several switchers can be plugged
+// into the same host, and hidapi selects a device by serial - identical serials would
+// make them indistinguishable and `hid_open(vid, pid, NULL)` would pick an arbitrary
+// one. So it is built at run time from the chip's 96-bit factory unique ID
+// (ESIG->UID0..2, at 0x1FFFF7E8) by usb_serial_init() in usb_switcher.c, which must run
+// before USBFSSetup().
+//
+// 24 hex characters, printed MSB-first from UID2 down to UID0. The full ID is used
+// rather than a fold of it: dies from the same wafer share large parts of the value, so
+// truncating invites collisions between exactly the boards most likely to sit on one
+// desk. The host CLI matches on a prefix, so nobody has to type all 24.
+#define SERIAL_HEX_CHARS 24
 
 struct usb_string_descriptor_struct {
 	uint8_t bLength;
 	uint8_t bDescriptorType;
 	uint16_t wString[];
 };
-const static struct usb_string_descriptor_struct string0 __attribute__((section(".rodata"))) = {
+static const struct usb_string_descriptor_struct string0 __attribute__((section(".rodata"))) = {
 	4, 3, {0x0409}
 };
-const static struct usb_string_descriptor_struct string1 __attribute__((section(".rodata"))) = {
+static const struct usb_string_descriptor_struct string1 __attribute__((section(".rodata"))) = {
 	sizeof(STR_MANUFACTURER), 3, STR_MANUFACTURER
 };
-const static struct usb_string_descriptor_struct string2 __attribute__((section(".rodata"))) = {
+static const struct usb_string_descriptor_struct string2 __attribute__((section(".rodata"))) = {
 	sizeof(STR_PRODUCT), 3, STR_PRODUCT
 };
-const static struct usb_string_descriptor_struct string3 __attribute__((section(".rodata"))) = {
-	sizeof(STR_SERIAL), 3, STR_SERIAL
+// Fixed-size twin of the struct above: a flexible array member cannot be given storage,
+// and this one lives in RAM so it can be filled at boot. descriptor_list stays const -
+// only the bytes it points at are writable.
+struct usb_serial_descriptor {
+	uint8_t  bLength;
+	uint8_t  bDescriptorType;
+	uint16_t wString[SERIAL_HEX_CHARS];
+};
+static struct usb_serial_descriptor serial_descriptor = {
+	sizeof(struct usb_serial_descriptor), 3, { 0 }
 };
 
 // Which descriptor to return for a given (wValue, wIndex) GET_DESCRIPTOR.
-const static struct descriptor_list_struct {
+static const struct descriptor_list_struct {
 	uint32_t	lIndexValue;
 	const uint8_t	*addr;
 	uint8_t		length;
@@ -167,7 +187,7 @@ const static struct descriptor_list_struct {
 	{0x00000300, (const uint8_t *)&string0, 4},
 	{0x04090301, (const uint8_t *)&string1, sizeof(STR_MANUFACTURER)},
 	{0x04090302, (const uint8_t *)&string2, sizeof(STR_PRODUCT)},
-	{0x04090303, (const uint8_t *)&string3, sizeof(STR_SERIAL)},
+	{0x04090303, (const uint8_t *)&serial_descriptor, sizeof(serial_descriptor)},
 };
 #define DESCRIPTOR_LIST_ENTRIES ((sizeof(descriptor_list))/(sizeof(struct descriptor_list_struct)))
 
