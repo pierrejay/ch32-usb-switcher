@@ -1,0 +1,10 @@
+# Non-root access to the CH32 USB switcher's hidraw node.
+#
+# Linux exposes HID devices through /dev/hidrawN, which is root-only by default;
+# macOS and Windows need no equivalent. Install with:
+#
+#   sudo cp udev/99-ch32-usb-switcher.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger
+#
+# Update the idProduct here if you change it in usb_config.h.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", TAG+="uaccess", MODE="0660"

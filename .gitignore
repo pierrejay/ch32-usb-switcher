@@ -1,0 +1,16 @@
+.DS_Store
+.vscode/
+compile_commands.json
+.cache/
+
+# ch32fun builds in place next to the sources
+usb_switcher.elf
+usb_switcher.bin
+usb_switcher_ext.bin
+usb_switcher.hex
+usb_switcher.lst
+usb_switcher.map
+
+# host artefacts
+host/usbswitch
+tests/descriptor_check

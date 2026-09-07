@@ -1,0 +1,108 @@
+// usb_switcher.c - USB pass-through power switcher.
+//
+// The CH32X035 drives the enable input of a load switch that gates VBUS to the
+// downstream port, and exposes it as a driverless HID device: one FEATURE report,
+// one byte, 0 = OFF / 1 = ON. SET_REPORT commands the state, GET_REPORT reads back
+// the state actually being driven on the pin.
+//
+// See usb_config.h for the descriptors and why the interface is a vendor-defined
+// HID rather than a keyboard/mouse or a CDC port.
+
+#include "ch32fun.h"
+#include "fsusb.h"     // resolves to sdk/ch32fun/extralibs/, and #includes fsusb.c itself
+
+// Enable line for the load switch. The switch's enable input has an external
+// pull-up, so a dead MCU - or one whose pin is still high-Z out of reset - leaves
+// the downstream port POWERED. The firmware's job is therefore never to "keep the
+// load alive", only to avoid pulling the line low unintentionally.
+#ifndef SWITCH_PIN
+#define SWITCH_PIN PB12
+#endif
+
+#define SWITCH_ON  FUN_HIGH
+#define SWITCH_OFF FUN_LOW
+
+// EP0 payload landing zone. fsusb copies the control data stage into this buffer
+// verbatim, report ID included, so byte 0 is the ID and byte 1 the state.
+static uint8_t g_report[SWITCH_REPORT_LEN];
+
+// g_requested is written from the USB interrupt, g_applied only from main().
+// Single-byte accesses are atomic on RV32, so no masking is needed either side.
+static volatile uint8_t g_requested = 1;   // what the host last asked for
+static volatile uint8_t g_applied   = 1;   // what the pin is actually driving
+
+// ---- HID hooks called by fsusb ---------------------------------------------
+
+// SET_REPORT setup stage: accept our report and point fsusb at the landing zone.
+// Returning 0 makes fsusb reject the request, so an unknown report ID can never
+// reach the switch.
+int HandleHidUserSetReportSetup(struct _USBState *ctx, tusb_control_request_t *req)
+{
+	if ((req->wValue & 0xff) != SWITCH_REPORT_ID) return 0;
+	if (req->wLength > sizeof(g_report))          return 0;
+	ctx->pCtrlPayloadPtr = g_report;
+	return req->wLength;
+}
+
+// SET_REPORT data stage complete. This runs inside the USB interrupt, in the middle
+// of the very control transfer that commanded the change, so it only LATCHES the
+// request: main() does the switching. Driving VBUS from here would put the load
+// transient inside the window where this transfer still has to be acknowledged.
+void HandleHidUserReportOutComplete(struct _USBState *ctx)
+{
+	(void)ctx;
+	g_requested = (g_report[1] != 0);
+}
+
+// GET_REPORT: answer with the state actually applied, not the requested one - the
+// two differ for the microseconds between the command and the main loop acting on
+// it, and reporting the truth is what makes a read-back worth having.
+int HandleHidUserGetReportSetup(struct _USBState *ctx, tusb_control_request_t *req)
+{
+	if ((req->wValue & 0xff) != SWITCH_REPORT_ID) return 0;
+	g_report[0] = SWITCH_REPORT_ID;
+	g_report[1] = g_applied;
+	ctx->pCtrlPayloadPtr = g_report;
+	return SWITCH_REPORT_LEN;
+}
+
+// Unused, but fsusb references them unconditionally when FUSB_HID_USER_REPORTS is on.
+void HandleHidUserReportDataOut(struct _USBState *ctx, uint8_t *data, int len)
+{
+	(void)ctx; (void)data; (void)len;
+}
+
+int HandleHidUserReportDataIn(struct _USBState *ctx, uint8_t *data, int len)
+{
+	(void)ctx; (void)data;
+	return len;
+}
+
+// ---- main ------------------------------------------------------------------
+
+int main(void)
+{
+	SystemInit();
+	funGpioInitAll();   // enables the GPIO port clocks; does not touch pin config
+
+	// ORDER MATTERS. Park the output data register HIGH *before* the pin becomes an
+	// output. The reset value of the data register is 0, so configuring the pin first
+	// and writing second would drive the enable line low for a few cycles and blink
+	// the downstream port off on every single MCU reset. Between reset and this point
+	// the pin is high-Z and the external pull-up holds the switch on, so the line is
+	// never released long enough to matter.
+	funDigitalWrite(SWITCH_PIN, SWITCH_ON);
+	funPinMode(SWITCH_PIN, GPIO_CFGLR_OUT_10Mhz_PP);
+
+	USBFSSetup();   // note: the older local copy in examples_x035 calls this FSUSBSetup()
+
+	while (1)
+	{
+		uint8_t want = g_requested;
+		if (want != g_applied)
+		{
+			funDigitalWrite(SWITCH_PIN, want ? SWITCH_ON : SWITCH_OFF);
+			g_applied = want;
+		}
+	}
+}

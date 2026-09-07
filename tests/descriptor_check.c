@@ -1,0 +1,184 @@
+// descriptor_check.c - compile the real usb_config.h on the host and check that the
+// hand-laid descriptor bytes are internally consistent.
+//
+// This exists because USB descriptors fail silently: a wrong wTotalLength or a stale
+// bNumInterfaces does not break the build, it just makes the device refuse to
+// enumerate, with no diagnostic anywhere. Every field checked here is one that has to
+// be updated by hand whenever the descriptor set changes.
+//
+// Run with `make -C tests` (or `make test` from the project root). No hardware needed.
+#include "usb_config.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int failures = 0;
+
+static void ok(int cond, const char *what, const char *detail)
+{
+	if (cond) return;
+	printf("  FAIL  %s%s%s\n", what, detail ? ": " : "", detail ? detail : "");
+	failures++;
+}
+
+static void okf(int cond, const char *what, int got, int want)
+{
+	char buf[128];
+	snprintf(buf, sizeof buf, "got %d (0x%02x), expected %d (0x%02x)", got, got, want, want);
+	ok(cond, what, cond ? NULL : buf);
+}
+
+// ---- USB descriptor set ----------------------------------------------------
+
+#define DT_CONFIG    0x02
+#define DT_INTERFACE 0x04
+#define DT_ENDPOINT  0x05
+#define DT_HID       0x21
+
+static void check_config_descriptor(void)
+{
+	const uint8_t *d = config_descriptor;
+	const int total = (int)sizeof(config_descriptor);
+
+	printf("config descriptor (%d bytes)\n", total);
+
+	okf(d[0] == 9, "config bLength", d[0], 9);
+	okf(d[1] == DT_CONFIG, "config bDescriptorType", d[1], DT_CONFIG);
+
+	const int wTotalLength = d[2] | (d[3] << 8);
+	okf(wTotalLength == total, "wTotalLength matches the actual array size",
+	    wTotalLength, total);
+
+	// Walk the chain by bLength: every descriptor must be non-empty and the walk
+	// must land exactly on the end of the array.
+	int off = 0, interfaces = 0, endpoints = 0, hids = 0, hid_off = -1;
+	while (off < total) {
+		const int len = d[off];
+		if (len == 0) { ok(0, "zero-length descriptor in the chain", NULL); return; }
+		if (off + len > total) { ok(0, "descriptor runs past the end of the array", NULL); return; }
+		switch (d[off + 1]) {
+		case DT_INTERFACE: interfaces++; break;
+		case DT_ENDPOINT:  endpoints++;  break;
+		case DT_HID:       hids++; if (hid_off < 0) hid_off = off; break;
+		default: break;
+		}
+		off += len;
+	}
+	okf(off == total, "bLength chain lands exactly on the end of the array", off, total);
+
+	okf(interfaces == d[4], "bNumInterfaces matches the interface descriptors present",
+	    d[4], interfaces);
+	okf(interfaces == FUSB_HID_INTERFACES,
+	    "interface count matches FUSB_HID_INTERFACES", interfaces, FUSB_HID_INTERFACES);
+	okf(hids == interfaces, "one HID descriptor per interface", hids, interfaces);
+
+	// FUSB_CONFIG_EPS counts EP0 as well, so it must be endpoints + 1. Undersizing it
+	// means fsusb allocates too few endpoint buffers.
+	okf(endpoints + 1 == FUSB_CONFIG_EPS,
+	    "FUSB_CONFIG_EPS covers every declared endpoint plus EP0",
+	    FUSB_CONFIG_EPS, endpoints + 1);
+
+	// The interface's own bNumEndpoints must agree with what follows it.
+	okf(d[9 + 4] == endpoints, "interface bNumEndpoints", d[9 + 4], endpoints);
+
+	// The HID descriptor's wDescriptorLength must match the report descriptor we ship,
+	// or the host reads a truncated / over-long report descriptor and gives up.
+	ok(hid_off > 0, "a HID descriptor is present", NULL);
+	if (hid_off > 0) {
+		const int wDescriptorLength = d[hid_off + 7] | (d[hid_off + 8] << 8);
+		okf(wDescriptorLength == (int)sizeof(SwitchRepDesc),
+		    "HID wDescriptorLength matches sizeof(SwitchRepDesc)",
+		    wDescriptorLength, (int)sizeof(SwitchRepDesc));
+		okf(d[hid_off] == 9, "HID descriptor bLength", d[hid_off], 9);
+
+		// descriptor_list serves the bare HID descriptor at a hardcoded offset for
+		// hosts that ask for 0x2100. If the layout above it ever changes, that
+		// constant silently starts pointing at the wrong bytes.
+		for (unsigned i = 0; i < DESCRIPTOR_LIST_ENTRIES; i++) {
+			if (descriptor_list[i].lIndexValue != 0x00002100) continue;
+			ok(descriptor_list[i].addr == config_descriptor + hid_off,
+			   "the 0x2100 descriptor_list entry points at the HID descriptor", NULL);
+			okf(descriptor_list[i].length == 9, "0x2100 entry length",
+			    descriptor_list[i].length, 9);
+		}
+	}
+}
+
+static void check_device_descriptor(void)
+{
+	printf("device descriptor (%d bytes)\n", (int)sizeof(device_descriptor));
+	okf(device_descriptor[0] == 18, "device bLength", device_descriptor[0], 18);
+	okf((int)sizeof(device_descriptor) == 18, "device descriptor array size",
+	    (int)sizeof(device_descriptor), 18);
+	okf(device_descriptor[1] == 0x01, "device bDescriptorType", device_descriptor[1], 0x01);
+}
+
+// ---- HID report descriptor -------------------------------------------------
+// Short-item format: bits 1:0 = size, 3:2 = type, 7:4 = tag.
+
+static void check_report_descriptor(void)
+{
+	const uint8_t *d = SwitchRepDesc;
+	const int total = (int)sizeof(SwitchRepDesc);
+	int off = 0, depth = 0, report_ids = 0, features = 0;
+	int report_size = -1, report_count = -1, usage_page = -1, seen_id = -1;
+
+	printf("HID report descriptor (%d bytes)\n", total);
+
+	while (off < total) {
+		const uint8_t item = d[off];
+		int size = item & 0x03;
+		if (size == 3) size = 4;
+		const int type = (item >> 2) & 0x03;
+		const int tag  = (item >> 4) & 0x0f;
+
+		if (off + 1 + size > total) { ok(0, "report item runs past the end", NULL); return; }
+		int value = 0;
+		for (int i = 0; i < size; i++) value |= d[off + 1 + i] << (8 * i);
+
+		if (type == 1) {              // global
+			if (tag == 0) usage_page = value;
+			if (tag == 7) report_size = value;
+			if (tag == 8) { report_ids++; seen_id = value; }
+			if (tag == 9) report_count = value;
+		} else if (type == 0) {       // main
+			if (tag == 10) depth++;                 // collection
+			if (tag == 12) depth--;                 // end collection
+			if (tag == 11) features++;              // feature
+		}
+		off += 1 + size;
+	}
+
+	okf(off == total, "report items land exactly on the end of the array", off, total);
+	okf(depth == 0, "collections are balanced", depth, 0);
+	okf(usage_page == 0xff, "usage page is vendor-defined (0xff)", usage_page, 0xff);
+	okf(report_ids == 1, "exactly one report ID is declared", report_ids, 1);
+	okf(seen_id == SWITCH_REPORT_ID, "the report ID is SWITCH_REPORT_ID",
+	    seen_id, SWITCH_REPORT_ID);
+	okf(features == 1, "exactly one FEATURE item", features, 1);
+	okf(report_size == 8, "report size is 8 bits", report_size, 8);
+	okf(report_count == SWITCH_REPORT_DATA_LEN, "report count matches SWITCH_REPORT_DATA_LEN",
+	    report_count, SWITCH_REPORT_DATA_LEN);
+
+	// The firmware buffer and the host transfer size both derive from this.
+	okf(SWITCH_REPORT_LEN == 1 + SWITCH_REPORT_DATA_LEN,
+	    "wire length is report ID + data", SWITCH_REPORT_LEN, 1 + SWITCH_REPORT_DATA_LEN);
+
+	// No keyboard/mouse collection: a generic desktop usage page here would let the
+	// OS claim the device as an input device. See usb_config.h.
+	ok(usage_page != 0x01, "not declared on the Generic Desktop page", NULL);
+}
+
+int main(void)
+{
+	check_device_descriptor();
+	check_config_descriptor();
+	check_report_descriptor();
+
+	if (failures) {
+		printf("\n%d check(s) FAILED\n", failures);
+		return 1;
+	}
+	printf("\nall descriptor checks passed\n");
+	return 0;
+}
