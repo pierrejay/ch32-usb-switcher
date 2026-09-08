@@ -225,8 +225,12 @@ static void check_report_descriptor(void)
 {
 	const uint8_t *d = SwitchRepDesc;
 	const int total = (int)sizeof(SwitchRepDesc);
-	int off = 0, depth = 0, report_ids = 0, features = 0;
-	int report_size = -1, report_count = -1, usage_page = -1, seen_id = -1;
+	int off = 0, depth = 0, features = 0;
+	int report_size = -1, report_count = -1, usage_page = -1;
+
+	// Collected per declared report so the checks below do not depend on declaration
+	// order, and so a report added without a matching buffer size is caught.
+	int ids[8], counts[8], nids = 0;
 
 	printf("HID report descriptor (%d bytes)\n", total);
 
@@ -244,12 +248,21 @@ static void check_report_descriptor(void)
 		if (type == 1) {              // global
 			if (tag == 0) usage_page = value;
 			if (tag == 7) report_size = value;
-			if (tag == 8) { report_ids++; seen_id = value; }
 			if (tag == 9) report_count = value;
+			if (tag == 8) {           // report ID
+				if (nids < (int)(sizeof ids / sizeof *ids)) {
+					ids[nids] = value;
+					counts[nids] = -1;   // filled in when its FEATURE item is seen
+					nids++;
+				}
+			}
 		} else if (type == 0) {       // main
 			if (tag == 10) depth++;                 // collection
 			if (tag == 12) depth--;                 // end collection
-			if (tag == 11) features++;              // feature
+			if (tag == 11) {                        // feature
+				features++;
+				if (nids > 0) counts[nids - 1] = report_count;
+			}
 		}
 		off += 1 + size;
 	}
@@ -257,21 +270,44 @@ static void check_report_descriptor(void)
 	okf(off == total, "report items land exactly on the end of the array", off, total);
 	okf(depth == 0, "collections are balanced", depth, 0);
 	okf(usage_page == 0xff, "usage page is vendor-defined (0xff)", usage_page, 0xff);
-	okf(report_ids == 1, "exactly one report ID is declared", report_ids, 1);
-	okf(seen_id == SWITCH_REPORT_ID, "the report ID is SWITCH_REPORT_ID",
-	    seen_id, SWITCH_REPORT_ID);
-	okf(features == 1, "exactly one FEATURE item", features, 1);
 	okf(report_size == 8, "report size is 8 bits", report_size, 8);
-	okf(report_count == SWITCH_REPORT_DATA_LEN, "report count matches SWITCH_REPORT_DATA_LEN",
-	    report_count, SWITCH_REPORT_DATA_LEN);
+	okf(nids == 2, "two reports are declared", nids, 2);
+	okf(features == nids, "every declared report has a FEATURE item", features, nids);
 
-	// The firmware buffer and the host transfer size both derive from this.
-	okf(SWITCH_REPORT_LEN == 1 + SWITCH_REPORT_DATA_LEN,
-	    "wire length is report ID + data", SWITCH_REPORT_LEN, 1 + SWITCH_REPORT_DATA_LEN);
-
-	// No keyboard/mouse collection: a generic desktop usage page here would let the
-	// OS claim the device as an input device. See usb_config.h.
+	// No keyboard/mouse collection: a generic desktop usage page here would let the OS
+	// claim the device as an input device. See usb_config.h.
 	ok(usage_page != 0x01, "not declared on the Generic Desktop page", NULL);
+
+	// Each report ID must be the one the firmware switches on, with the payload size the
+	// firmware expects - the two are validated against each other in
+	// HandleHidUserSetReportSetup, so a drift here means a report the host can send and
+	// the device refuses.
+	struct { int id; int count; const char *what; } want[] = {
+		{ SWITCH_REPORT_ID,     SWITCH_REPORT_DATA_LEN, "switch report" },
+		{ BOOTLOADER_REPORT_ID, BOOTLOADER_MAGIC_LEN,   "bootloader report" },
+	};
+	for (unsigned w = 0; w < sizeof want / sizeof *want; w++) {
+		int found = -1;
+		for (int i = 0; i < nids; i++) if (ids[i] == want[w].id) found = i;
+		char buf[96];
+		snprintf(buf, sizeof buf, "%s (id 0x%02x) is declared", want[w].what, want[w].id);
+		ok(found >= 0, buf, NULL);
+		if (found < 0) continue;
+		snprintf(buf, sizeof buf, "%s payload size", want[w].what);
+		okf(counts[found] == want[w].count, buf, counts[found], want[w].count);
+	}
+
+	// The firmware receives every report into one buffer. Undersizing it against the
+	// largest declared report is a control-transfer buffer overflow.
+	const int longest = 1 + (SWITCH_REPORT_DATA_LEN > BOOTLOADER_MAGIC_LEN
+	                         ? SWITCH_REPORT_DATA_LEN : BOOTLOADER_MAGIC_LEN);
+	okf(MAX_REPORT_LEN >= longest,
+	    "MAX_REPORT_LEN covers the longest declared report", MAX_REPORT_LEN, longest);
+	okf(SWITCH_REPORT_LEN == 1 + SWITCH_REPORT_DATA_LEN,
+	    "switch wire length is report ID + data", SWITCH_REPORT_LEN, 1 + SWITCH_REPORT_DATA_LEN);
+	okf(BOOTLOADER_REPORT_LEN == 1 + BOOTLOADER_MAGIC_LEN,
+	    "bootloader wire length is report ID + magic",
+	    BOOTLOADER_REPORT_LEN, 1 + BOOTLOADER_MAGIC_LEN);
 }
 
 int main(void)

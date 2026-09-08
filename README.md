@@ -123,7 +123,7 @@ The split costs nothing and removes the failure mode regardless.)
 | `board_config.h` | per-board wiring (pin, active level); the Makefile parameterises it |
 | `usb_config.h` | USB identity and the hand-laid descriptor bytes |
 | `funconfig.h` | ch32fun build configuration (clock, 5 V mode, no printf) |
-| `host/` | the hidapi CLI |
+| `cli/` | the hidapi CLI |
 | `tests/` | host-side descriptor consistency checks |
 | `ldscript/` | linker script; full 20 KiB SRAM (no PIOC here) |
 | `udev/` | Linux rule for non-root hidraw access |
@@ -134,13 +134,31 @@ The split costs nothing and removes the failure mode regardless.)
 
 ```sh
 git submodule update --init
-make                     # reference board -> build/reference/usb-switcher-reference.bin
-make BOARD=weact         # dev board       -> build/weact/usb-switcher-weact.bin
-make host                # host CLI        -> host/usbswitch
+make help                # the full menu, with the options currently in effect
+make                     # firmware + CLI (everything)
+make BOARD=weact         # the same, for the dev board
+make cli                 # host tool       -> cli/usbswitch
 make test                # descriptor checks, no hardware needed
-make flash               # USB bootloader: hold BOOT while plugging in (needs wchisp)
-make BOARD=weact flash
 ```
+
+### Flashing
+
+Three routes, deliberately independent of one another:
+
+| command | how it reaches the chip | when |
+|---|---|---|
+| `make userflash` | the running firmware reboots itself into the ROM bootloader on a HID command, then `wchisp` flashes | **the normal route for the dongle** — no button, no probe |
+
+| `make flash` | `wchisp` over the ROM bootloader | board already in ISP mode (BOOT held at power-up) |
+| `make FLASHER=minichlink flash` | a WCH-Link / tapioca probe on the RVSWD pads | recovery: works regardless of what the chip is running, or whether USB works at all |
+
+`make minichlink` builds that tool from the submodule (it needs libusb). Building it does
+not dirty `sdk/ch32fun` — upstream's own `.gitignore` covers the binary.
+
+`userflash` polls for the bootloader rather than sleeping and hoping, and gives up after
+`BOOTLOADER_TIMEOUT` seconds (15 by default) naming the two ways out. Note that
+`wchisp probe` exits 0 even when it finds nothing, so the presence test is `wchisp info`,
+which actually opens the chip.
 
 The toolchain prefix is auto-detected (`riscv-wch-elf`, `riscv-none-embed`,
 `riscv64-unknown-elf`, …); override with `make PREFIX=...`. hidapi is needed only for
@@ -188,7 +206,7 @@ does not show up.
   actually looks at is `FUSB_VDD_5V`.
 - **The USB identity is a placeholder.** `1209:0001` uses the pid.codes community VID.
   Register your own product ID there before distributing hardware, and update
-  `usb_config.h`, `host/usbswitch.c` and the udev rule together.
+  `usb_config.h`, `cli/usbswitch.c` and the udev rule together.
 - **The pin and supply come from `BOARD=`**, not from editing sources. `board_config.h`
   holds the defaults and documents the coupling between the active level and the external
   pull-up: they are what make the board fail safe (dead MCU ⇒ port powered), so inverting
@@ -236,17 +254,36 @@ alone.
 
 ## Status
 
-The `weact` build is verified on a CH32X035 board over USB, on macOS:
+Verified on the production dongle (5 V, PA4, behind its WCH hub) and on a WeAct dev
+board, on macOS:
 
 - enumerates as `1209:0001`, `PrimaryUsagePage = 255` (not claimed by the OS input
-  stack, so no Input Monitoring prompt), `MaxFeatureReportSize = 2`
-- the report descriptor read back by the host is byte-identical to `SwitchRepDesc`
-- `SET_REPORT` and `GET_REPORT` both work, with consistent read-back
-- ~2500 transactions with zero failures, zero wrong states, and no re-enumeration
-  (IOKit `sessionID` stable throughout)
+  stack, so no Input Monitoring prompt); the report descriptor read back by the host is
+  byte-identical to `SwitchRepDesc`
+- the **5 V transceiver path** works — `usb_apply_5v_phy()` is what makes the dongle
+  enumerate at all
+- the serial is the chip's own unique ID, and two boards on hand differ only in the
+  middle of the value: they share `ABCD` and `BDF0` at the end of their UID words. Leading
+  with the populated words is what keeps a short prefix discriminating
+- `SET_REPORT` / `GET_REPORT` both work, ~2500 transactions with zero failures, zero
+  wrong states and a stable IOKit `sessionID`
+- **switching a real load** on PA4, with the switcher surviving its own VBUS transient
+  without a USB reset
 
-Not yet exercised, all on the `reference` build: the **5 V path** (`usb_apply_5v_phy()`
-is compiled in only there, and the dev board runs at 3.3 V), **`PA4`** as the switch pin,
-the firmware driving a **real load switch** rather than an LED, and **two switchers on
-one host** — the per-chip serial and the CLI's prefix matching have been exercised
-against a single board only.
+### Recovery, tested by pulling the plug
+
+The bootloader round trip holds up under abuse:
+
+- yank the dongle right after it reboots into the bootloader → it comes back running the
+  application
+- yank it *while `wchisp` is erasing the flash* → it restarts in bootloader mode (there is
+  no application left to run) and `make userflash` recovers it. The reboot request fails,
+  since there is no HID device to send it to; make is told to ignore that, and the wait
+  finds the board already sitting in its bootloader
+
+So the worst realistic case — empty flash, no application — is self-recovering over USB
+alone. `FLASHER=minichlink` through the RVSWD pads remains the backstop for anything that
+leaves USB dead.
+
+Not exercised: two switchers plugged in at once. The per-chip serial and the CLI's
+ambiguity refusal have only been run against one board at a time.

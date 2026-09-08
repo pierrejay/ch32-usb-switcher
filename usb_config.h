@@ -48,6 +48,18 @@
 #define SWITCH_REPORT_DATA_LEN  1                             // one byte: 0 = OFF, 1 = ON
 #define SWITCH_REPORT_LEN       (1 + SWITCH_REPORT_DATA_LEN)  // what the host transfers
 
+// A second, write-only report reboots the board into the CH32X035's ROM USB bootloader,
+// so it can be reflashed over USB alone - the production dongle exposes RVSWD but has no
+// BOOT button. It carries a 64-bit magic value rather than a flag: this one is not
+// idempotent and not undoable from the host side, so a malformed report must never be
+// able to stumble into it.
+#define BOOTLOADER_REPORT_ID    0x02
+#define BOOTLOADER_MAGIC_LEN    8
+#define BOOTLOADER_REPORT_LEN   (1 + BOOTLOADER_MAGIC_LEN)
+
+// One buffer serves both reports.
+#define MAX_REPORT_LEN          BOOTLOADER_REPORT_LEN
+
 // ---- device descriptor -----------------------------------------------------
 static const uint8_t device_descriptor[] = {
 	18,           // bLength
@@ -81,6 +93,11 @@ static const uint8_t SwitchRepDesc[] =
 		HID_REPORT_ID    ( SWITCH_REPORT_ID )  // (this macro supplies its own comma)
 		HID_REPORT_COUNT ( SWITCH_REPORT_DATA_LEN ),
 		HID_USAGE        ( 0x01 ),
+		HID_FEATURE      ( HID_DATA | HID_VARIABLE | HID_ABSOLUTE ),
+
+		HID_REPORT_ID    ( BOOTLOADER_REPORT_ID )
+		HID_REPORT_COUNT ( BOOTLOADER_MAGIC_LEN ),
+		HID_USAGE        ( 0x02 ),
 		HID_FEATURE      ( HID_DATA | HID_VARIABLE | HID_ABSOLUTE ),
 	HID_COLLECTION_END,
 };
@@ -141,8 +158,9 @@ static const uint8_t config_descriptor[] =
 // (ESIG->UID0..2, at 0x1FFFF7E8) by usb_serial_init() in usb_switcher.c, which must run
 // before USBFSSetup().
 //
-// 24 hex characters, printed MSB-first from UID2 down to UID0. The full ID is used
-// rather than a fold of it: dies from the same wafer share large parts of the value, so
+// 24 hex characters. The word order is chosen so that the first characters discriminate -
+// see usb_serial_init(), where it matters more than it looks. The full ID is used rather
+// than a fold of it: dies from the same wafer share large parts of the value, so
 // truncating invites collisions between exactly the boards most likely to sit on one
 // desk. The host CLI matches on a prefix, so nobody has to type all 24.
 #define SERIAL_HEX_CHARS 24

@@ -51,7 +51,13 @@ static void usb_apply_5v_phy(void)
 
 // EP0 payload landing zone. fsusb copies the control data stage into this buffer
 // verbatim, report ID included, so byte 0 is the ID and byte 1 the state.
-static uint8_t g_report[SWITCH_REPORT_LEN];
+static uint8_t g_report[MAX_REPORT_LEN];
+
+// 64-bit magic for the bootloader report. Arbitrary, but fixed: see usb_config.h.
+static const uint8_t BOOTLOADER_MAGIC[BOOTLOADER_MAGIC_LEN] = {
+	0x5B, 0xA7, 0x1E, 0xC0, 0xDE, 0x42, 0x91, 0x3F
+};
+static volatile uint8_t g_enterBootloader = 0;
 
 // g_requested is written from the USB interrupt, g_applied only from main().
 // Single-byte accesses are atomic on RV32, so no masking is needed either side.
@@ -65,10 +71,18 @@ static volatile uint8_t g_applied   = 1;   // what the pin is actually driving
 // reach the switch.
 int HandleHidUserSetReportSetup(struct _USBState *ctx, tusb_control_request_t *req)
 {
-	if ((req->wValue & 0xff) != SWITCH_REPORT_ID) return 0;
-	if (req->wLength > sizeof(g_report))          return 0;
+	// Each report has one legal length. Checking it here rather than in the completion
+	// hook means a short or over-long request is refused before any bytes are accepted.
+	unsigned want;
+	switch (req->wValue & 0xff) {
+	case SWITCH_REPORT_ID:     want = SWITCH_REPORT_LEN;     break;
+	case BOOTLOADER_REPORT_ID: want = BOOTLOADER_REPORT_LEN; break;
+	default:                   return 0;
+	}
+	if (req->wLength != want) return 0;
+
 	ctx->pCtrlPayloadPtr = g_report;
-	return req->wLength;
+	return (int)want;
 }
 
 // SET_REPORT data stage complete. This runs inside the USB interrupt, in the middle
@@ -78,12 +92,24 @@ int HandleHidUserSetReportSetup(struct _USBState *ctx, tusb_control_request_t *r
 void HandleHidUserReportOutComplete(struct _USBState *ctx)
 {
 	(void)ctx;
+
+	if (g_report[0] == BOOTLOADER_REPORT_ID) {
+		// Compare the whole magic before latching anything - see the comment in
+		// usb_config.h for why this command is gated far harder than the other one.
+		for (int i = 0; i < BOOTLOADER_MAGIC_LEN; i++)
+			if (g_report[1 + i] != BOOTLOADER_MAGIC[i]) return;
+		g_enterBootloader = 1;
+		return;
+	}
+
 	g_requested = (g_report[1] != 0);
 }
 
 // GET_REPORT: answer with the state actually applied, not the requested one - the
 // two differ for the microseconds between the command and the main loop acting on
 // it, and reporting the truth is what makes a read-back worth having.
+// Only the switch report is readable. The bootloader report is write-only: returning 0
+// makes fsusb NAK a GET on it.
 int HandleHidUserGetReportSetup(struct _USBState *ctx, tusb_control_request_t *req)
 {
 	if ((req->wValue & 0xff) != SWITCH_REPORT_ID) return 0;
@@ -106,14 +132,24 @@ int HandleHidUserReportDataIn(struct _USBState *ctx, uint8_t *data, int len)
 }
 
 // Build the USB serial string from the chip's factory unique ID, so that two switchers
-// on the same host are told apart. ESIG->UID0..2 is 96 read-only bits programmed at
-// manufacture; we print them MSB-first as 24 hex characters into the RAM descriptor
-// declared in usb_config.h. Must run BEFORE USBFSSetup(): after that the host may ask
-// for the string at any moment.
+// on the same host are told apart. ESIG->UID0..2 is 96 read-only bits at 0x1FFFF7E8; we
+// print them as 24 hex characters into the RAM descriptor declared in usb_config.h.
+// Must run BEFORE USBFSSetup(): after that the host may ask for the string at any moment.
+//
+// Word order is UID0, UID1, UID2 - deliberately NOT the natural big-endian UID2..UID0.
+// On the part measured here UID2 reads 0xFFFFFFFF, i.e. that word is simply not
+// programmed, so leading with it would make every board's serial start with the same
+// eight characters and destroy the CLI's prefix matching: `-s FFFF` would match every
+// switcher on the host. Putting the populated words first means the first few characters
+// discriminate, which is what anyone actually types.
+//
+// All 96 bits are still emitted rather than truncating to the 64 that carry entropy
+// here: that is a single-chip observation, and another lot may well populate UID2. The
+// dead word costs eight characters at the tail, where it bothers nobody.
 static void usb_serial_init(void)
 {
 	static const char hex[] = "0123456789ABCDEF";
-	const uint32_t uid[3] = { ESIG->UID2, ESIG->UID1, ESIG->UID0 };
+	const uint32_t uid[3] = { ESIG->UID0, ESIG->UID1, ESIG->UID2 };
 
 	int n = 0;
 	for (int w = 0; w < 3; w++)
@@ -121,11 +157,62 @@ static void usb_serial_init(void)
 			serial_descriptor.wString[n++] = (uint16_t)hex[(uid[w] >> (nibble * 4)) & 0xF];
 }
 
+// ---- ROM bootloader entry --------------------------------------------------
+//
+// The CH32X035 boots from either the user section or the boot section (the factory USB
+// ISP ROM), selected by FLASH_STATR_BOOT_MODE - a bit that survives reset. So there is
+// nothing to write: the "magic word plus boot-reason check" is already in silicon, and
+// the ROM is already the bootloader. This is the same sequence minichlink applies to a
+// target over the debug interface (minichlink.c, HALT_MODE_GO_TO_BOOTLOADER); the only
+// difference is that here the CPU does it to itself.
+//
+// Both key registers must be unlocked: KEYR for FLASH in general, BOOT_MODEKEYR for the
+// section switch specifically.
+static void enter_rom_bootloader(void)
+{
+	FLASH->KEYR          = FLASH_KEY1;
+	FLASH->KEYR          = FLASH_KEY2;
+	FLASH->BOOT_MODEKEYR = FLASH_KEY1;
+	FLASH->BOOT_MODEKEYR = FLASH_KEY2;
+	FLASH->STATR         = FLASH_STATR_BOOT_MODE;
+	FLASH->CTLR          = CR_LOCK_Set;
+
+	NVIC_SystemReset();
+	while (1) { }
+}
+
+// Leave the section switch disarmed whenever the application runs.
+//
+// This does NOT protect against the ROM failing to clear the bit after a flash: in that
+// case we would boot straight back into the ROM and this code would never run - the loop
+// closes before the application gets a say. Recovery from that is the exposed RVSWD port,
+// nothing else.
+//
+// What it does cover is an arming that never completed its round trip: if the bit is set
+// and the reset does not follow (a power cut in the wrong microsecond), it would sit
+// armed and the next entirely innocent reset would drop into the bootloader unasked.
+// Clearing it here makes arming strictly one-shot.
+//
+// Read first, and only unlock if it is actually set - no reason to touch the FLASH key
+// registers on every boot for nothing.
+static void boot_mode_disarm(void)
+{
+	if (!(FLASH->STATR & FLASH_STATR_BOOT_MODE)) return;
+
+	FLASH->KEYR          = FLASH_KEY1;
+	FLASH->KEYR          = FLASH_KEY2;
+	FLASH->BOOT_MODEKEYR = FLASH_KEY1;
+	FLASH->BOOT_MODEKEYR = FLASH_KEY2;
+	FLASH->STATR         = 0;
+	FLASH->CTLR          = CR_LOCK_Set;
+}
+
 // ---- main ------------------------------------------------------------------
 
 int main(void)
 {
 	SystemInit();
+	boot_mode_disarm();
 	funGpioInitAll();   // enables the GPIO port clocks; does not touch pin config
 
 	// ORDER MATTERS. Park the output data register HIGH *before* the pin becomes an
@@ -145,6 +232,18 @@ int main(void)
 
 	while (1)
 	{
+		if (g_enterBootloader)
+		{
+			// Same discipline as the switch command, for a stronger reason: this runs
+			// outside the interrupt, so the control transfer that asked for it has
+			// already been acknowledged. The delay lets the host see that acknowledgement
+			// and close the transaction before the bus drops from under it - otherwise
+			// the tool that sent the command reports a failure for a request that in fact
+			// succeeded.
+			Delay_Ms(50);
+			enter_rom_bootloader();
+		}
+
 		uint8_t want = g_requested;
 		if (want != g_applied)
 		{

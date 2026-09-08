@@ -7,5 +7,5 @@ compile_commands.json
 build/
 
 # host artefacts
-host/usbswitch
+cli/usbswitch
 tests/descriptor_check

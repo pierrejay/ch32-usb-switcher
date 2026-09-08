@@ -6,13 +6,14 @@
 //   usbswitch toggle               read, then invert
 //   usbswitch status               print "on" or "off"
 //   usbswitch is-on                print nothing; exit 0 if on, 2 if off
+//   usbswitch bootloader           reboot into the ROM USB bootloader for reflashing
 //
 //   -s / --serial <prefix>         pick one board when several are plugged in
 //   -q / --quiet                   suppress the confirmation line
 //
-// Speaks the device's single HID FEATURE report. hidapi puts the report ID in byte 0 of
-// the buffer and transfers it as part of the control payload, so every exchange is two
-// bytes: { report id, state }.
+// Speaks the device's HID FEATURE reports. hidapi puts the report ID in byte 0 of the
+// buffer and transfers it as part of the control payload, so the switch exchange is two
+// bytes ({ id, state }) and the bootloader one is nine ({ id, 8-byte magic }).
 //
 // Each board reports its chip's 96-bit factory unique ID as the USB serial (24 hex
 // characters), so several switchers on one host are distinguishable. Matching is on a
@@ -31,13 +32,17 @@
 // Must match usb_config.h.
 #define VENDOR_ID         0x1209
 #define PRODUCT_ID        0x0001
-#define SWITCH_REPORT_ID  0x01
-#define REPORT_LEN        2
+#define SWITCH_REPORT_ID      0x01
+#define REPORT_LEN            2
+#define BOOTLOADER_REPORT_ID  0x02
+#define BOOTLOADER_REPORT_LEN 9
+// Must match BOOTLOADER_MAGIC in usb_switcher.c.
+#define BOOTLOADER_MAGIC { 0x5B, 0xA7, 0x1E, 0xC0, 0xDE, 0x42, 0x91, 0x3F }
 
 static void usage(FILE *out, const char *argv0)
 {
 	fprintf(out,
-		"usage: %s <list|on|off|toggle|status|is-on> [-s <serial-prefix>] [-q]\n"
+		"usage: %s <list|on|off|toggle|status|is-on|bootloader> [-s <serial-prefix>] [-q]\n"
 		"\n"
 		"  list     list every switcher plugged in, with its serial\n"
 		"  on       power the downstream port\n"
@@ -45,6 +50,12 @@ static void usage(FILE *out, const char *argv0)
 		"  toggle   read the current state, then invert it\n"
 		"  status   print \"on\" or \"off\"\n"
 		"  is-on    print nothing; exit 0 if on, 2 if off (for shell tests)\n"
+		"\n"
+		"  bootloader   reboot into the CH32X035 ROM USB bootloader so the board can be\n"
+		"               reflashed over USB (the dongle has no BOOT button). The switcher\n"
+		"               disappears from the bus and a WCH bootloader device appears in its\n"
+		"               place; the downstream port stays powered throughout. Recover with\n"
+		"               `make userflash`, or over RVSWD if anything goes wrong.\n"
 		"\n"
 		"  -s, --serial <prefix>  select one board by a prefix of its serial\n"
 		"  -q, --quiet            suppress the confirmation line\n",
@@ -226,6 +237,20 @@ int main(int argc, char **argv)
 					rc = 1;
 				}
 			}
+		}
+	} else if (!strcmp(cmd, "bootloader")) {
+		unsigned char buf[BOOTLOADER_REPORT_LEN] = { BOOTLOADER_REPORT_ID };
+		const unsigned char magic[] = BOOTLOADER_MAGIC;
+		memcpy(buf + 1, magic, sizeof magic);
+
+		if (hid_send_feature_report(h, buf, sizeof buf) < 0) {
+			fprintf(stderr, "reboot request failed: %ls\n", hid_error(h));
+			rc = 1;
+		} else if (!quiet) {
+			// The device acknowledges, waits, then resets - so a success here means the
+			// request was accepted, not that the bootloader is up yet. Give it time to
+			// re-enumerate before anything tries to flash it.
+			printf("rebooting into bootloader\n");
 		}
 	} else {
 		usage(stderr, argv[0]);
