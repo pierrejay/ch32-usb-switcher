@@ -1,5 +1,7 @@
 # ch32-usb-switcher
 
+<img src="hardware/pcb_3d_top.png" alt="The switcher PCB, top view" width="400">
+
 A small dongle that plugs into a USB-A port and switches the power of whatever is plugged
 into its USB-C port, from the command line.
 
@@ -20,8 +22,6 @@ It is meant for light loads (current limit around 1.5 A) and two jobs:
 
 The board costs a few euros to make (under €10 each).
 
-![top](hardware/pcb_3d_top.png)
-
 ## Hardware
 
 ```
@@ -40,8 +40,12 @@ enable pin (`PA4`).
   advertises 1.5 A to the device through its CC resistors.
 - An LED shows the port state. Both USB ports have ESD protection (USBLC6).
 
-The MCU runs straight from 5 V. The schematic and the EasyEDA Pro project are in
-[`hardware/`](hardware/).
+The MCU runs straight from 5 V.
+
+The board fits the cheapest fabrication options: 4 layers with the standard 7628
+stackup. [`hardware/`](hardware/) has the EasyEDA Pro project, the schematic (PDF), 3D
+renders and an [interactive BOM](hardware/interactive_bom.html) (download it and open it
+in a browser; GitHub only shows the source).
 
 ## Usage
 
@@ -100,3 +104,7 @@ need them.
   5 V, and the board then fails to enumerate. The firmware corrects this itself
   (`usb_apply_5v_phy()`). The upstream fix is in [`patches/`](patches/).
 - Tested on macOS. Not tested yet: Windows, and two dongles plugged in at the same time.
+
+## License
+
+MIT, see [`LICENSE`](LICENSE). This covers the firmware, the CLI and the hardware files.
