@@ -224,13 +224,15 @@ int main(int argc, char **argv)
 
 		if (write_state(h, want) < 0) {
 			rc = 1;
-		} else if (!quiet) {
+		} else {
 			// Read back rather than announce what we asked for: the device reports
 			// the state actually driven on the pin, which is the useful answer.
+			// -q only silences the confirmation line; the check still runs, since
+			// scripts are exactly where a silent mismatch would go unnoticed.
 			int state = read_state(h);
 			if (state < 0) rc = 1;
 			else {
-				printf("%s\n", state ? "on" : "off");
+				if (!quiet) printf("%s\n", state ? "on" : "off");
 				if (state != want) {
 					fprintf(stderr, "warning: device reports '%s' after being told '%s'\n",
 						state ? "on" : "off", want ? "on" : "off");

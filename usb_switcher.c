@@ -9,45 +9,39 @@
 // HID rather than a keyboard/mouse or a CDC port.
 
 #include "ch32fun.h"
-#include "board_config.h"
 #include "fsusb.h"     // resolves to sdk/ch32fun/extralibs/, and #includes fsusb.c itself
 
-// SWITCH_PIN / SWITCH_LEVEL_ON / SWITCH_LEVEL_OFF come from board_config.h, which the
-// Makefile parameterises per BOARD. The enable input has an external pull-up, so a dead
-// MCU - or one whose pin is still high-Z out of reset - leaves the downstream port
-// POWERED. The firmware's job is therefore never to "keep the load alive", only to
-// avoid pulling the line to the off level unintentionally.
+// Load switch enable (MT9700 EN). R4 pulls it up to VBUS, so a dead MCU - or one whose
+// pin is still high-Z out of reset - leaves the downstream port POWERED. The firmware's
+// job is therefore never to "keep the load alive", only to avoid pulling the line low
+// unintentionally.
+#define SWITCH_PIN        PA4
+#define SWITCH_LEVEL_ON   FUN_HIGH
+#define SWITCH_LEVEL_OFF  FUN_LOW
 
-#if FUNCONF_USE_5V_VDD
-// ch32fun does not implement the 5 V USB path for the x035. In extralibs/fsusb.c the
-// CH32X03x branch has its FUSB_VDD_5V case commented out - it has been that way since
-// the file was first added - and unconditionally applies the 3.3 V configuration:
+// The MCU runs straight from VBUS, and ch32fun does not implement the 5 V USB path for
+// the x035: in extralibs/fsusb.c the CH32X03x branch has its FUSB_VDD_5V case commented
+// out and unconditionally applies the 3.3 V configuration:
 //
 //     AFIO->CTLR = (AFIO->CTLR & ~(UDP_PUE_MASK | UDM_PUE_MASK))
 //                | USB_PHY_V33 | UDP_PUE_1K5 | USB_IOEN;
 //
-// Two things have to change when VDD is 5 V rather than 3.3 V:
+// Two things have to change at 5 V:
 //
-//   - USB_PHY_V33 must be CLEARED. AFIO_CTLR bit 6 is documented as the "USB
-//     transceiver PHY output and pull-up limiter configuration". Setting it says the
-//     supply is already at USB signalling level so the transceiver can drive straight
-//     through; leaving it set on a 5 V rail would drive D+/D- out of spec.
-//   - The D+ pull-up drops from 1.5 kR to 10 kR, because it terminates to VDD. 1.5 kR
-//     to 5 V would park D+ well above the idle window the host expects.
+//   - USB_PHY_V33 must be CLEARED. AFIO_CTLR bit 6 is the "USB transceiver PHY output
+//     and pull-up limiter configuration"; left set on a 5 V rail it drives D+/D- out of
+//     spec.
+//   - The D+ pull-up goes from 1.5 kR to 10 kR, because it terminates to VDD.
 //
 // Applied right after USBFSSetup(), which is the only place it can go: setup writes
-// AFIO->CTLR itself, so anything done earlier is overwritten. That leaves a few
-// microseconds where D+ is pulled up through 1.5 kR, far below the host's attach
-// debounce, so it is not observable - but it is why this is a fix-up rather than a
-// configuration option.
-//
-// NOT VERIFIED ON HARDWARE. Inert unless FUNCONF_USE_5V_VDD is 1.
+// AFIO->CTLR itself, so anything done earlier is overwritten. The few microseconds with
+// 1.5 kR in place are far below the host's attach debounce. Without this the board does
+// not enumerate at all. See patches/ for the upstream fix.
 static void usb_apply_5v_phy(void)
 {
 	AFIO->CTLR = (AFIO->CTLR & ~(UDP_PUE_MASK | UDM_PUE_MASK | USB_PHY_V33))
 	           | UDP_PUE_10K | USB_IOEN;
 }
-#endif
 
 // EP0 payload landing zone. fsusb copies the control data stage into this buffer
 // verbatim, report ID included, so byte 0 is the ID and byte 1 the state.
@@ -58,6 +52,9 @@ static const uint8_t BOOTLOADER_MAGIC[BOOTLOADER_MAGIC_LEN] = {
 	0x5B, 0xA7, 0x1E, 0xC0, 0xDE, 0x42, 0x91, 0x3F
 };
 static volatile uint8_t g_enterBootloader = 0;
+
+// Report ID accepted by the SET_REPORT setup stage, checked again at completion.
+static uint8_t g_setReportId = 0;
 
 // g_requested is written from the USB interrupt, g_applied only from main().
 // Single-byte accesses are atomic on RV32, so no masking is needed either side.
@@ -81,6 +78,7 @@ int HandleHidUserSetReportSetup(struct _USBState *ctx, tusb_control_request_t *r
 	}
 	if (req->wLength != want) return 0;
 
+	g_setReportId = req->wValue & 0xff;
 	ctx->pCtrlPayloadPtr = g_report;
 	return (int)want;
 }
@@ -93,7 +91,11 @@ void HandleHidUserReportOutComplete(struct _USBState *ctx)
 {
 	(void)ctx;
 
-	if (g_report[0] == BOOTLOADER_REPORT_ID) {
+	// Dispatch on the ID validated at setup, not on the payload's first byte: the two
+	// must agree, and a payload claiming another report than the one announced is dropped.
+	if (g_report[0] != g_setReportId) return;
+
+	if (g_setReportId == BOOTLOADER_REPORT_ID) {
 		// Compare the whole magic before latching anything - see the comment in
 		// usb_config.h for why this command is gated far harder than the other one.
 		for (int i = 0; i < BOOTLOADER_MAGIC_LEN; i++)
@@ -226,9 +228,7 @@ int main(void)
 
 	usb_serial_init();   // must precede USBFSSetup(): the host can ask for the string at once
 	USBFSSetup();        // note: the older local copy in examples_x035 calls this FSUSBSetup()
-#if FUNCONF_USE_5V_VDD
 	usb_apply_5v_phy();
-#endif
 
 	while (1)
 	{

@@ -2,40 +2,26 @@
 #
 # Run `make help` for the menu.
 #
-# This does NOT use ch32fun.mk's build rules. That file is written for single-file
-# examples: TARGET is both the output name and the source basename, so it cannot produce
-# one artefact per board. Getting that wrong here is not cosmetic - flashing the 3.3 V
-# build onto the 5 V board drives D+/D- out of spec - so every artefact carries its board
-# name and lives in its own directory. The ch32fun submodule is still the source of the
-# SDK; only the recipes below are ours.
+# This does NOT use ch32fun.mk's build rules; the ch32fun submodule is the source of the
+# SDK, only the recipes below are ours.
 
 PROJECT := usb-switcher
-BOARD   ?= reference
 FLASHER ?= wchisp
-
-# ---- board selection --------------------------------------------------------
-ifeq ($(BOARD),reference)
-BOARD_CPPFLAGS := -DSWITCH_PIN=PA4 -DFUNCONF_USE_5V_VDD=1
-BOARD_DESC     := switcher PCB, 5 V, load switch on PA4
-else ifeq ($(BOARD),weact)
-BOARD_CPPFLAGS := -DSWITCH_PIN=PB12 -DFUNCONF_USE_5V_VDD=0
-BOARD_DESC     := WeAct dev board, 3.3 V, PB12
-else
-$(error Unknown BOARD '$(BOARD)'; expected one of: reference weact)
-endif
+# Serial prefix of the board userflash should reboot, when several are plugged in.
+SERIAL  ?=
 
 CH32FUN        := sdk/ch32fun/ch32fun
 MINICHLINK_DIR := sdk/ch32fun/minichlink
 MINICHLINK     := $(MINICHLINK_DIR)/minichlink
 LINKER_SCRIPT  := ldscript/Link_CH32X035.ld
-BUILD_DIR      := build/$(BOARD)
-TARGET         := $(BUILD_DIR)/$(PROJECT)-$(BOARD)
+BUILD_DIR      := build
+TARGET         := $(BUILD_DIR)/$(PROJECT)
 
 # ---- flashing back end ------------------------------------------------------
 # Two independent routes to the chip, which is the point: when one is unavailable the
 # other still works.
-#   wchisp     - the CH32X035's own ROM USB bootloader. Needs the board in ISP mode,
-#                either by holding BOOT at power-up or via `usbswitch bootloader`
+#   wchisp     - the CH32X035's own ROM USB bootloader. A blank chip boots straight
+#                into it; a programmed one gets there via `usbswitch bootloader`
 #                (see the userflash target). No probe, no wiring.
 #   minichlink - through a WCH-Link / tapioca probe on the RVSWD pads. It talks to the
 #                debug module, which does not care what the chip is currently running,
@@ -81,7 +67,7 @@ CFLAGS := $(CODEGEN_FLAGS) -std=gnu11 -Wall -Wextra -MMD -MP \
 	-DCH32X035F8 -DCH32X03X -DCH32X03x -DCH32X035 \
 	-I. -I$(CH32FUN) -I$(CH32FUN)/../extralibs \
 	-Wno-expansion-to-defined \
-	$(BOARD_CPPFLAGS) $(EXTRA_CPPFLAGS)
+	$(EXTRA_CPPFLAGS)
 LDFLAGS := $(CODEGEN_FLAGS) -static-libgcc -nostdlib \
 	-T$(LINKER_SCRIPT) -Wl,--gc-sections -Wl,--print-memory-usage \
 	-Wl,-Map=$(TARGET).map
@@ -91,6 +77,13 @@ LDLIBS := -lgcc
 # as part of this translation unit and must not be listed separately.
 OBJECTS := $(BUILD_DIR)/usb_switcher.o $(BUILD_DIR)/ch32fun.o
 DEPS    := $(OBJECTS:.o=.d)
+
+# Rebuild when the flags change, not only the sources: make cannot see that EXTRA_CPPFLAGS
+# or PREFIX differ from the last run, and would otherwise keep a stale object.
+FLAGS_STAMP := $(BUILD_DIR)/flags.stamp
+FLAGS_NOW   := $(CC) $(CFLAGS) $(LDFLAGS)
+$(shell mkdir -p $(BUILD_DIR); \
+	[ "$$(cat $(FLAGS_STAMP) 2>/dev/null)" = '$(FLAGS_NOW)' ] || printf '%s' '$(FLAGS_NOW)' > $(FLAGS_STAMP))
 
 .PHONY: all help fw firmware cli flash userflash minichlink test \
 	clean clean-cli clean-tests check-tools check-submodules wait-bootloader
@@ -113,30 +106,19 @@ help:
 	'  make clean                remove everything make built' \
 	'' \
 	'FLASH' \
-	'  make userflash            ask a RUNNING board to reboot into its bootloader,' \
-	'                            then flash it. No button, no probe - the normal' \
-	'                            route for the production dongle.' \
-	'  make flash                flash a board already in ISP mode (BOOT held at' \
-	'                            power-up), or via a probe if FLASHER=minichlink' \
+	'  make flash                first flash: a new chip boots straight into its ROM' \
+	'                            USB bootloader, so just plug it in' \
+	'  make userflash            every flash after that: the running firmware reboots' \
+	'                            itself into the bootloader, then wchisp flashes it' \
 	'' \
 	'OPTIONS' \
-	'  BOARD=reference           switcher PCB: 5 V, load switch on PA4   [default]' \
-	'  BOARD=weact               WeAct dev board: 3.3 V, PB12 (on-board LED)' \
-	'  FLASHER=wchisp            ROM USB bootloader over the USB cable    [default]' \
-	'  FLASHER=minichlink        WCH-Link / tapioca probe on the RVSWD pads. Talks to' \
-	'                            the debug module, so it works regardless of what the' \
-	'                            chip is running or whether USB is alive at all.' \
+	'  SERIAL=<prefix>           which board userflash reboots, if several are plugged in' \
+	'  FLASHER=minichlink        flash through a WCH-Link on the SWD pads instead' \
 	'  BOOTLOADER_TIMEOUT=$(BOOTLOADER_TIMEOUT)      seconds userflash waits for the bootloader' \
 	'  PREFIX=<prefix>           override RISC-V toolchain auto-detection' \
-	'  EXTRA_CPPFLAGS=<flags>    extra defines for a one-off board' \
-	'' \
-	'EXAMPLES' \
-	'  make userflash                    production dongle: no button, no probe' \
-	'  make BOARD=weact flash            dev board (hold BOOT while plugging in)' \
-	'  make FLASHER=minichlink flash     recovery: straight through the RVSWD pads' \
+	'  EXTRA_CPPFLAGS=<flags>    extra compiler defines' \
 	'' \
 	'CURRENT' \
-	'  BOARD    = $(BOARD)  ($(BOARD_DESC))' \
 	'  FLASHER  = $(FLASHER)' \
 	'  PREFIX   = $(if $(PREFIX),$(PREFIX),<none found - pass PREFIX=>)' \
 	'  firmware = $(TARGET).bin' \
@@ -147,15 +129,15 @@ fw firmware: $(TARGET).bin
 
 $(OBJECTS): | check-tools check-submodules
 
-$(BUILD_DIR)/usb_switcher.o: usb_switcher.c
+$(BUILD_DIR)/usb_switcher.o: usb_switcher.c $(FLAGS_STAMP)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ch32fun.o: $(CH32FUN)/ch32fun.c
+$(BUILD_DIR)/ch32fun.o: $(CH32FUN)/ch32fun.c $(FLAGS_STAMP)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -Wno-unused-parameter -c $< -o $@
 
-$(TARGET).elf: $(OBJECTS) $(LINKER_SCRIPT)
+$(TARGET).elf: $(OBJECTS) $(LINKER_SCRIPT) $(FLAGS_STAMP)
 	@mkdir -p $(@D)
 	$(CC) $(OBJECTS) $(LDFLAGS) $(LDLIBS) -o $@
 	$(SIZE) $@
@@ -176,22 +158,22 @@ check-submodules:
 flash: $(TARGET).bin $(FLASH_DEPS)
 ifeq ($(FLASHER),wchisp)
 	@$(WCHISP) info >/dev/null 2>&1 || { \
-		echo "No board in ISP mode." >&2; \
-		echo "  - plug it in while holding BOOT, or" >&2; \
+		echo "No board in its bootloader." >&2; \
+		echo "  - a blank board enters it by itself: check the cable and hub" >&2; \
 		echo "  - if it is running this firmware:  make userflash" >&2; \
 		echo "  - if USB is dead:                  make FLASHER=minichlink flash" >&2; \
 		exit 1; }
 endif
 	$(FLASH_CMD)
 
-# Reflash a board that is running and reachable over USB, with no BOOT button: the
+# Reflash a board that is running and reachable over USB (it has no BOOT button): the
 # firmware reboots itself into the ROM bootloader on command. Always wchisp, whatever
 # FLASHER says - the whole point of this route is that it needs no probe.
 #
 # The reboot request is allowed to fail: the board may already be sitting in its
 # bootloader from an interrupted attempt, in which case the wait below finds it anyway.
 userflash: $(TARGET).bin cli
-	@-./cli/usbswitch bootloader
+	@-./cli/usbswitch bootloader $(if $(SERIAL),-s $(SERIAL))
 	@$(MAKE) --no-print-directory wait-bootloader
 	$(WCHISP) flash $(TARGET).bin
 
@@ -206,8 +188,8 @@ wait-bootloader:
 	done; \
 	echo " - timed out"; \
 	echo "The board never entered its bootloader." >&2; \
-	echo "  - plug it in while holding BOOT, then: make flash" >&2; \
-	echo "  - or go through the probe:              make FLASHER=minichlink flash" >&2; \
+	echo "  - several switchers plugged in? pick one: make userflash SERIAL=<prefix>" >&2; \
+	echo "  - or go through the SWD pads:          make FLASHER=minichlink flash" >&2; \
 	exit 1
 
 minichlink: $(MINICHLINK)
