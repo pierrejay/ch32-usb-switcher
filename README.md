@@ -103,7 +103,7 @@ need them.
 - **5 V USB:** ch32fun applies the 3.3 V USB transceiver settings on the CH32X035 even at
   5 V, and the board then fails to enumerate. The firmware corrects this itself
   (`usb_apply_5v_phy()`). The upstream fix is in [`patches/`](patches/).
-- Tested on macOS. Not tested yet: Windows, and two dongles plugged in at the same time.
+- Not tested yet on Windows.
 
 ## License
 
