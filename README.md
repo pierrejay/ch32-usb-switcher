@@ -45,9 +45,8 @@ enable pin (`PA4`).
 The MCU runs straight from 5 V.
 
 The board fits JLCPCB economic PCBA service: 4 layers with the standard 7628
-stackup. [`hardware/`](hardware/) has the EasyEDA Pro project, the schematic (PDF), 3D
-renders and an [interactive BOM](hardware/interactive_bom.html) (download it and open it
-in a browser; GitHub only shows the source).
+stackup. The design files can be found in [`hardware/`](hardware/)
+(schematic + EasyEDA Pro project).
 
 ## Usage
 
