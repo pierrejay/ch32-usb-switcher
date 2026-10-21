@@ -3,8 +3,12 @@
 # Linux exposes HID devices through /dev/hidrawN, which is root-only by default;
 # macOS and Windows need no equivalent. Install with:
 #
-#   sudo cp udev/99-ch32-usb-switcher.rules /etc/udev/rules.d/
+#   sudo cp udev/70-ch32-usb-switcher.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload && sudo udevadm trigger
+#
+# The number matters: TAG+="uaccess" only takes effect if it is set before
+# 73-seat-late.rules, which turns that tag into permissions for the logged-in user.
+# A 99- prefix runs too late and silently leaves the node root-only.
 #
 # Update the idProduct here if you change it in usb_config.h.
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", TAG+="uaccess", MODE="0660"

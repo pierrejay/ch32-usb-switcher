@@ -9,3 +9,4 @@ build/
 # host artefacts
 cli/usbswitch
 tests/descriptor_check
+tests/hid_check

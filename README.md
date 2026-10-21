@@ -12,7 +12,7 @@ usbswitch toggle
 usbswitch status    # -> on | off
 ```
 
-It is meant for light loads (current limit around 1.5 A) and two jobs:
+It is meant for light loads and two jobs:
 
 - **Scripted power cycling** while developing a USB device: test what a flash write does
   when the power drops in the middle of it, run a reboot loop overnight, etc.
@@ -20,7 +20,7 @@ It is meant for light loads (current limit around 1.5 A) and two jobs:
   power switching. Those are rare, often badly documented, and `uhubctl` support is
   hit-and-miss.
 
-The board costs a few euros to make (under €10 each).
+The board costs a few euros to make (under €10 each from JLCPCB).
 
 ## Hardware
 
@@ -36,13 +36,15 @@ enable pin (`PA4`).
 
 - **The port is on by default.** The enable pin is pulled up to VBUS, so the port is
   powered when the MCU is dead, held in reset or not flashed yet.
-- **Current:** the MT9700's limit is set by R3 (4.7 kΩ, about 1.5 A), and the USB-C port
-  advertises 1.5 A to the device through its CC resistors.
+- **Current:** the USB-C port advertises default USB power (56 kΩ on CC), so devices 
+  that honour it stay within what a USB-A port supplies (500/900 mA). Devices that 
+  ignore it can draw more, up to the load switch's limit of about 1.5 A (set by R3): 
+  make sure the upstream port can supply it.
 - An LED shows the port state. Both USB ports have ESD protection (USBLC6).
 
 The MCU runs straight from 5 V.
 
-The board fits the cheapest fabrication options: 4 layers with the standard 7628
+The board fits JLCPCB economic PCBA service: 4 layers with the standard 7628
 stackup. [`hardware/`](hardware/) has the EasyEDA Pro project, the schematic (PDF), 3D
 renders and an [interactive BOM](hardware/interactive_bom.html) (download it and open it
 in a browser; GitHub only shows the source).
@@ -73,7 +75,7 @@ submodule. You need a RISC-V GCC (detected automatically) for the firmware,
 ```sh
 git submodule update --init
 make            # firmware + CLI
-make test       # USB descriptor checks, no hardware needed
+make test       # descriptors, HID callbacks and simulated flashing (needs Python 3)
 ```
 
 **No probe is ever needed.** A blank CH32X035 boots straight into its ROM USB bootloader,
@@ -104,7 +106,3 @@ need them.
   5 V, and the board then fails to enumerate. The firmware corrects this itself
   (`usb_apply_5v_phy()`). The upstream fix is in [`patches/`](patches/).
 - Not tested yet on Windows.
-
-## License
-
-MIT, see [`LICENSE`](LICENSE). This covers the firmware, the CLI and the hardware files.

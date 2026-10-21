@@ -226,7 +226,7 @@ static void check_report_descriptor(void)
 	const uint8_t *d = SwitchRepDesc;
 	const int total = (int)sizeof(SwitchRepDesc);
 	int off = 0, depth = 0, features = 0;
-	int report_size = -1, report_count = -1, usage_page = -1;
+	int report_size = -1, report_count = -1, usage_page = -1, top_collection = -1;
 
 	// Collected per declared report so the checks below do not depend on declaration
 	// order, and so a report added without a matching buffer size is caught.
@@ -257,7 +257,10 @@ static void check_report_descriptor(void)
 				}
 			}
 		} else if (type == 0) {       // main
-			if (tag == 10) depth++;                 // collection
+			if (tag == 10) {                        // collection
+				if (depth == 0 && top_collection < 0) top_collection = value;
+				depth++;
+			}
 			if (tag == 12) depth--;                 // end collection
 			if (tag == 11) {                        // feature
 				features++;
@@ -269,7 +272,12 @@ static void check_report_descriptor(void)
 
 	okf(off == total, "report items land exactly on the end of the array", off, total);
 	okf(depth == 0, "collections are balanced", depth, 0);
-	okf(usage_page == 0xff, "usage page is vendor-defined (0xff)", usage_page, 0xff);
+	// Vendor-defined is 0xFF00-0xFFFF (HID Usage Tables). 0x00FF is reserved: a one-byte
+	// Usage Page item cannot express a vendor page.
+	okf(usage_page >= 0xFF00 && usage_page <= 0xFFFF,
+	    "usage page is vendor-defined (0xFF00-0xFFFF)", usage_page, 0xFF00);
+	// HID 1.11 §8.4: top-level collections are Application collections (type 1).
+	okf(top_collection == 0x01, "top-level collection is Application", top_collection, 0x01);
 	okf(report_size == 8, "report size is 8 bits", report_size, 8);
 	okf(nids == 2, "two reports are declared", nids, 2);
 	okf(features == nids, "every declared report has a FEATURE item", features, nids);

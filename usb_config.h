@@ -86,10 +86,14 @@ static const uint8_t device_descriptor[] = {
 // rather than assume, which matters after the device has been re-plugged.
 static const uint8_t SwitchRepDesc[] =
 {
-	HID_USAGE_PAGE  ( 0xff ),                  // vendor-defined page
+	// Vendor-defined pages are 0xFF00-0xFFFF: a two-byte item. (A one-byte 0xff would be
+	// page 0x00FF, which is reserved, not vendor-defined.)
+	HID_USAGE_PAGE_N( 0xFF00, 2 ),
 	HID_USAGE       ( 0x01 ),
 	HID_REPORT_SIZE ( 8 ),
-	HID_COLLECTION  ( HID_COLLECTION_LOGICAL ),
+	// Top-level collections must be Application: that is what the host's HID stack
+	// (Windows' in particular) exposes as a device.
+	HID_COLLECTION  ( HID_COLLECTION_APPLICATION ),
 		HID_REPORT_ID    ( SWITCH_REPORT_ID )  // (this macro supplies its own comma)
 		HID_REPORT_COUNT ( SWITCH_REPORT_DATA_LEN ),
 		HID_USAGE        ( 0x01 ),

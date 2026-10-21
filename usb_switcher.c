@@ -53,8 +53,20 @@ static const uint8_t BOOTLOADER_MAGIC[BOOTLOADER_MAGIC_LEN] = {
 };
 static volatile uint8_t g_enterBootloader = 0;
 
-// Report ID accepted by the SET_REPORT setup stage, checked again at completion.
-static uint8_t g_setReportId = 0;
+// Report ID accepted by the SET_REPORT setup stage, checked again at completion, then
+// cleared. 0 is not a valid report ID, so it doubles as "no SET_REPORT armed".
+static volatile uint8_t g_setReportId = 0;
+
+// wValue of a GET/SET_REPORT carries the report type in its high byte.
+#define HID_REPORT_TYPE_FEATURE 3
+
+// Class/interface request in the expected direction, carrying a feature report on
+// our only interface. fsusb also dispatches vendor requests to these HID hooks.
+static int report_request_ok(const tusb_control_request_t *req, uint8_t request_type)
+{
+	return req->bmRequestType == request_type &&
+	       (req->wValue >> 8) == HID_REPORT_TYPE_FEATURE && req->wIndex == 0;
+}
 
 // g_requested is written from the USB interrupt, g_applied only from main().
 // Single-byte accesses are atomic on RV32, so no masking is needed either side.
@@ -64,19 +76,23 @@ static volatile uint8_t g_applied   = 1;   // what the pin is actually driving
 // ---- HID hooks called by fsusb ---------------------------------------------
 
 // SET_REPORT setup stage: accept our report and point fsusb at the landing zone.
-// Returning 0 makes fsusb reject the request, so an unknown report ID can never
-// reach the switch.
+// A NEGATIVE return makes fsusb stall the request. Returning 0 does not: fsusb then
+// accepts the data stage anyway and still calls HandleHidUserReportOutComplete(), on
+// whatever g_report last held - which at boot is all zeros, i.e. "switch OFF".
 int HandleHidUserSetReportSetup(struct _USBState *ctx, tusb_control_request_t *req)
 {
+	g_setReportId = 0;
+	if (!report_request_ok(req, 0x21)) return -1;  // host-to-device, class, interface
+
 	// Each report has one legal length. Checking it here rather than in the completion
 	// hook means a short or over-long request is refused before any bytes are accepted.
 	unsigned want;
 	switch (req->wValue & 0xff) {
 	case SWITCH_REPORT_ID:     want = SWITCH_REPORT_LEN;     break;
 	case BOOTLOADER_REPORT_ID: want = BOOTLOADER_REPORT_LEN; break;
-	default:                   return 0;
+	default:                   return -1;
 	}
-	if (req->wLength != want) return 0;
+	if (req->wLength != want) return -1;
 
 	g_setReportId = req->wValue & 0xff;
 	ctx->pCtrlPayloadPtr = g_report;
@@ -91,11 +107,14 @@ void HandleHidUserReportOutComplete(struct _USBState *ctx)
 {
 	(void)ctx;
 
-	// Dispatch on the ID validated at setup, not on the payload's first byte: the two
-	// must agree, and a payload claiming another report than the one announced is dropped.
-	if (g_report[0] != g_setReportId) return;
+	// Act only on a transfer whose setup stage was accepted, and only once. Dispatch on
+	// the ID validated there, not on the payload's first byte: the two must agree, and a
+	// payload claiming another report than the one announced is dropped.
+	uint8_t id = g_setReportId;
+	g_setReportId = 0;
+	if (id == 0 || g_report[0] != id) return;
 
-	if (g_setReportId == BOOTLOADER_REPORT_ID) {
+	if (id == BOOTLOADER_REPORT_ID) {
 		// Compare the whole magic before latching anything - see the comment in
 		// usb_config.h for why this command is gated far harder than the other one.
 		for (int i = 0; i < BOOTLOADER_MAGIC_LEN; i++)
@@ -110,11 +129,14 @@ void HandleHidUserReportOutComplete(struct _USBState *ctx)
 // GET_REPORT: answer with the state actually applied, not the requested one - the
 // two differ for the microseconds between the command and the main loop acting on
 // it, and reporting the truth is what makes a read-back worth having.
-// Only the switch report is readable. The bootloader report is write-only: returning 0
-// makes fsusb NAK a GET on it.
+// Only the switch report is readable. The bootloader report is write-only. Anything
+// else is stalled (negative return): returning 0 would make fsusb NAK it, leaving the
+// host to wait for its timeout instead of failing at once.
 int HandleHidUserGetReportSetup(struct _USBState *ctx, tusb_control_request_t *req)
 {
-	if ((req->wValue & 0xff) != SWITCH_REPORT_ID) return 0;
+	if (!report_request_ok(req, 0xA1)) return -1;  // device-to-host, class, interface
+	if ((req->wValue & 0xff) != SWITCH_REPORT_ID) return -1;
+	if (req->wLength < SWITCH_REPORT_LEN) return -1;
 	g_report[0] = SWITCH_REPORT_ID;
 	g_report[1] = g_applied;
 	ctx->pCtrlPayloadPtr = g_report;

@@ -101,7 +101,7 @@ help:
 	'  make                      firmware + CLI (everything)' \
 	'  make fw                   firmware only    -> $(TARGET).bin' \
 	'  make cli                  host tool only   -> cli/usbswitch' \
-	'  make test                 descriptor checks, no hardware needed' \
+	'  make test                 descriptors, HID and flash workflow; no hardware' \
 	'  make minichlink           build the RVSWD host tool from the submodule' \
 	'  make clean                remove everything make built' \
 	'' \
@@ -155,14 +155,29 @@ check-submodules:
 		echo "Missing sdk/ch32fun; run: git submodule update --init" >&2; exit 1; }
 
 # ---- flashing ---------------------------------------------------------------
+# Number of WCH chips currently sitting in their ROM bootloader. wchisp flashes the first
+# one it finds and has no notion of which board that is, so every wchisp flash below
+# insists on exactly one. `wchisp probe` exits 0 whatever it finds, hence the parse; an
+# output it does not recognise yields an empty count, which every check treats as a
+# failure rather than as zero.
+BOOTLOADER_COUNT = $(WCHISP) probe 2>&1 | sed -n 's/.*Found \([0-9][0-9]*\) USB device.*/\1/p' | head -1
+
 flash: $(TARGET).bin $(FLASH_DEPS)
 ifeq ($(FLASHER),wchisp)
-	@$(WCHISP) info >/dev/null 2>&1 || { \
+	@n=$$($(BOOTLOADER_COUNT)); \
+	if [ "$$n" = 1 ]; then exit 0; fi; \
+	if [ -z "$$n" ]; then \
+		echo "Could not read the output of '$(WCHISP) probe'." >&2; \
+	elif [ "$$n" = 0 ]; then \
 		echo "No board in its bootloader." >&2; \
 		echo "  - a blank board enters it by itself: check the cable and hub" >&2; \
 		echo "  - if it is running this firmware:  make userflash" >&2; \
 		echo "  - if USB is dead:                  make FLASHER=minichlink flash" >&2; \
-		exit 1; }
+	else \
+		echo "Expected exactly one board in its bootloader, found '$$n'." >&2; \
+		echo "Unplug the others: wchisp cannot tell which one it would flash." >&2; \
+	fi; \
+	exit 1
 endif
 	$(FLASH_CMD)
 
@@ -170,26 +185,40 @@ endif
 # firmware reboots itself into the ROM bootloader on command. Always wchisp, whatever
 # FLASHER says - the whole point of this route is that it needs no probe.
 #
-# The reboot request is allowed to fail: the board may already be sitting in its
-# bootloader from an interrupted attempt, in which case the wait below finds it anyway.
+# The board flashed must be the one that was asked to reboot, so:
+#   - nothing may already be in a bootloader beforehand, or wchisp could pick that one;
+#   - the reboot request must succeed (a wrong or ambiguous SERIAL stops here);
+#   - exactly one bootloader must then appear.
+# A board left in its bootloader by an interrupted flash is not reachable this way:
+# with it as the only one plugged in, use `make flash`.
 userflash: $(TARGET).bin cli
-	@-./cli/usbswitch bootloader $(if $(SERIAL),-s $(SERIAL))
+	@n=$$($(BOOTLOADER_COUNT)); \
+	if [ -z "$$n" ]; then echo "Could not read the output of '$(WCHISP) probe'." >&2; exit 1; fi; \
+	[ "$$n" = 0 ] || { \
+		echo "A board is already in its bootloader ($$n found); userflash cannot tell it" >&2; \
+		echo "apart from the one it reboots. Flash it with make flash, or unplug it." >&2; \
+		exit 1; }
+	@./cli/usbswitch bootloader $(if $(SERIAL),-s $(SERIAL))
 	@$(MAKE) --no-print-directory wait-bootloader
 	$(WCHISP) flash $(TARGET).bin
 
 # Poll for the ROM bootloader instead of sleeping a fixed amount and hoping. Bounded:
-# if it never appears, say so and name the two ways out, rather than hanging.
-# Split out so it can be run on its own (and tested) without sending a reboot command.
+# if it never appears, say so rather than hanging. Split out so it can be run on its own
+# (and tested) without sending a reboot command.
 wait-bootloader:
 	@printf 'waiting for the ROM bootloader (up to %ss)' '$(BOOTLOADER_TIMEOUT)'
 	@i=0; while [ $$i -lt $(BOOTLOADER_TIMEOUT) ]; do \
-		if $(WCHISP) info >/dev/null 2>&1; then echo " - found"; exit 0; fi; \
+		n=$$($(BOOTLOADER_COUNT)); \
+		if [ "$$n" = 1 ]; then echo " - found"; exit 0; fi; \
+		if [ -n "$$n" ] && [ "$$n" -gt 1 ]; then \
+			echo " - $$n found" >&2; \
+			echo "Several boards in their bootloader; refusing to guess which to flash." >&2; \
+			exit 1; fi; \
 		printf '.'; sleep 1; i=$$((i+1)); \
 	done; \
 	echo " - timed out"; \
 	echo "The board never entered its bootloader." >&2; \
-	echo "  - several switchers plugged in? pick one: make userflash SERIAL=<prefix>" >&2; \
-	echo "  - or go through the SWD pads:          make FLASHER=minichlink flash" >&2; \
+	echo "  - go through the SWD pads: make FLASHER=minichlink flash" >&2; \
 	exit 1
 
 minichlink: $(MINICHLINK)
@@ -201,9 +230,9 @@ $(MINICHLINK): | check-submodules
 cli:
 	+$(MAKE) -C cli
 
-# Descriptor consistency checks. USB descriptors fail silently - a wrong length just
-# means the device never enumerates - so this runs the numbers that have to be kept in
-# sync by hand. No hardware and no cross toolchain needed.
+# Host regression checks: descriptors, the firmware's actual HID callbacks, and the
+# flash recipes with fake devices. No hardware or cross toolchain needed; Python 3
+# runs the flash scenarios in a temporary directory.
 test:
 	+$(MAKE) -C tests
 
